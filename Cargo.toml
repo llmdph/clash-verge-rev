@@ -8,6 +8,7 @@ members = [
   "crates/tauri-plugin-clash-verge-sysinfo",
   "crates/clash-verge-i18n",
   "crates/clash-verge-limiter",
+  "clash-verge-gpui",
 ]
 resolver = "2"
 
@@ -31,6 +32,7 @@ strip = "none"
 overflow-checks = true
 lto = false
 rpath = false
+
 
 [profile.fast-release]
 inherits = "release"

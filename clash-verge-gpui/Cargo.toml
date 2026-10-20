@@ -1,0 +1,28 @@
+[package]
+name = "clash-verge-gpui"
+version = "2.5.9"
+edition = "2024"
+description = "Clash Verge native desktop client built on gpui-kit."
+license = "GPL-3.0-only"
+publish = false
+
+# Separate package so tauri-build's embedded manifest is not linked into this
+# binary. gpui-pre already ships its own manifest; combining both in one bin
+# fails the Windows linker with CVT1100.
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+clash-verge-media-unlock = { workspace = true }
+dirs = "7"
+futures-util = "0.3"
+gpui-kit = "=0.7.1"
+reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
