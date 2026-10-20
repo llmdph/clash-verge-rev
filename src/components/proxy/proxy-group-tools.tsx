@@ -9,12 +9,13 @@ import VisibilityOffRounded from '@mui/icons-material/VisibilityOffRounded'
 import VisibilityRounded from '@mui/icons-material/VisibilityRounded'
 import WifiTetheringOffRounded from '@mui/icons-material/WifiTetheringOffRounded'
 import WifiTetheringRounded from '@mui/icons-material/WifiTetheringRounded'
-import { Box, IconButton, type SxProps } from '@mui/material'
+import { Box, CircularProgress, IconButton, type SxProps } from '@mui/material'
 import { useDebounceFn } from 'ahooks'
 import { memo, useEffect, useRef } from 'react'
 import { flushSync } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 
+import { useGroupTesting } from '@/hooks/use-group-testing'
 import { useVerge } from '@/hooks/use-verge'
 import delayManager from '@/services/delay'
 import { showNotice } from '@/services/notice-service'
@@ -63,6 +64,7 @@ export const ProxyGroupTools = memo(function ProxyGroupTools(props: Props) {
   const { t } = useTranslation()
 
   const { verge } = useVerge()
+  const testing = useGroupTesting(groupName)
   const defaultLatencyUrl =
     verge?.default_latency_test?.trim() ||
     'http://cp.cloudflare.com/generate_204'
@@ -171,6 +173,7 @@ export const ProxyGroupTools = memo(function ProxyGroupTools(props: Props) {
         size="small"
         color="inherit"
         title={t('proxies.page.tooltips.delayCheck')}
+        disabled={testing}
         onClick={(e) => {
           e.preventDefault()
           e.stopPropagation()
@@ -188,7 +191,11 @@ export const ProxyGroupTools = memo(function ProxyGroupTools(props: Props) {
           onCheckDelay()
         }}
       >
-        <NetworkCheckRounded fontSize="inherit" />
+        {testing ? (
+          <CircularProgress size={16} color="inherit" />
+        ) : (
+          <NetworkCheckRounded fontSize="inherit" />
+        )}
       </IconButton>
 
       <IconButton

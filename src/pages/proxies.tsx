@@ -1,10 +1,10 @@
 import { LanOutlined, LanRounded, WarningRounded } from '@mui/icons-material'
-import { Box, Button, ButtonGroup } from '@mui/material'
+import { Box, ButtonGroup } from '@mui/material'
 import { useLockFn } from 'ahooks'
 import { useCallback, useEffect, useReducer, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { BasePage, TooltipIcon } from '@/components/base'
+import { AsyncButton, BasePage, TooltipIcon } from '@/components/base'
 import { ProviderButton } from '@/components/proxy/provider-button'
 import { ProxyGroups } from '@/components/proxy/proxy-groups'
 import {
@@ -169,18 +169,18 @@ const ProxyPage = () => {
 
           <ButtonGroup size="small">
             {MODES.map((mode) => (
-              <Button
+              <AsyncButton
                 key={mode}
                 variant={mode === curMode ? 'contained' : 'outlined'}
                 onClick={() => onChangeMode(mode)}
                 sx={{ textTransform: 'capitalize' }}
               >
                 {t(`proxies.page.modes.${mode}`)}
-              </Button>
+              </AsyncButton>
             ))}
           </ButtonGroup>
 
-          <Button
+          <AsyncButton
             size="small"
             variant={isChainMode ? 'contained' : 'outlined'}
             onClick={onToggleChainMode}
@@ -194,7 +194,7 @@ const ProxyPage = () => {
             }
           >
             {t('proxies.page.actions.toggleChain')}
-          </Button>
+          </AsyncButton>
         </Box>
       }
     >

@@ -18,26 +18,36 @@ import {
   Button,
   ButtonBase,
   Chip,
+  CircularProgress,
   ClickAwayListener,
   IconButton,
   MenuItem,
   MenuList,
   Paper,
-  Popper,
-  type PopperProps,
   Tooltip,
   Typography,
   alpha,
   useTheme,
 } from '@mui/material'
 import { useLockFn } from 'ahooks'
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router'
 
 import { EnhancedCard } from '@/components/home/enhanced-card'
 import type { ProxySortType } from '@/components/proxy/use-filter-sort'
 import { useGroupDelays } from '@/hooks/use-group-delays'
+import { useGroupTesting } from '@/hooks/use-group-testing'
+import { usePendingProxySelection } from '@/hooks/use-pending-proxy-selection'
 import { useProfiles } from '@/hooks/use-profiles'
 import { useProxySelection } from '@/hooks/use-proxy-selection'
 import { useVerge } from '@/hooks/use-verge'
@@ -70,39 +80,6 @@ const AUTO_CHECK_DEFAULT_INTERVAL_MINUTES = 5
 const AUTO_CHECK_INITIAL_DELAY_MS = 100
 const PROXY_MENU_MAX_HEIGHT = 500
 const PROXY_MENU_VIEWPORT_MARGIN = 8
-
-const proxyMenuModifiers: PopperProps['modifiers'] = [
-  {
-    name: 'menuSize',
-    enabled: true,
-    phase: 'beforeRead',
-    fn: ({ state }) => {
-      const popper = state.elements.popper
-      const anchor = state.elements.reference.getBoundingClientRect()
-      const viewportHeight = popper.ownerDocument.documentElement.clientHeight
-      // Use the larger side before flip runs so sizing cannot alternate with placement.
-      const availableHeight =
-        Math.max(anchor.top, viewportHeight - anchor.bottom) -
-        PROXY_MENU_VIEWPORT_MARGIN
-      popper.style.width = `${anchor.width}px`
-      popper.style.setProperty(
-        '--proxy-menu-max-height',
-        `${Math.max(0, Math.min(PROXY_MENU_MAX_HEIGHT, availableHeight))}px`,
-      )
-      state.rects.popper.width = popper.offsetWidth
-      state.rects.popper.height = popper.offsetHeight
-    },
-  },
-  {
-    name: 'showMenu',
-    enabled: true,
-    phase: 'beforeWrite',
-    requires: ['computeStyles'],
-    fn: ({ state }) => {
-      state.styles.popper.visibility = 'visible'
-    },
-  },
-]
 
 interface ProxyOption {
   memberIndex: number
@@ -247,32 +224,84 @@ const PersistentSelect = ({
   const valueId = `${id}-value`
   const listboxId = `${id}-listbox`
   const anchorRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLUListElement>(null)
+  const alignedRef = useRef(false)
 
-  const popperOptions = useMemo<PopperProps['popperOptions']>(
-    () => ({
-      onFirstUpdate: () => {
-        const list = listRef.current
-        const paper = list?.parentElement
-        const item =
-          list?.querySelector<HTMLElement>(
-            '[aria-selected="true"]:not([aria-disabled="true"])',
-          ) ??
-          list?.querySelector<HTMLElement>(
-            '[role="option"]:not([aria-disabled="true"])',
-          )
-        if (!item || !paper) return
+  useLayoutEffect(() => {
+    if (!open) {
+      alignedRef.current = false
+      return
+    }
 
-        // Focusing before positioning can scroll the page instead of just the menu.
-        item.focus({ preventScroll: true })
-        paper.scrollTop +=
-          item.getBoundingClientRect().top -
-          paper.getBoundingClientRect().top -
-          (paper.clientHeight - item.offsetHeight) / 2
-      },
-    }),
-    [],
-  )
+    const anchor = anchorRef.current
+    const menu = menuRef.current
+    if (!anchor || !menu) return
+
+    const place = (scrollIntoView: boolean) => {
+      const rect = anchor.getBoundingClientRect()
+      const viewportHeight = menu.ownerDocument.documentElement.clientHeight
+      const availableBelow = Math.max(
+        0,
+        viewportHeight - rect.bottom - PROXY_MENU_VIEWPORT_MARGIN,
+      )
+      const availableAbove = Math.max(0, rect.top - PROXY_MENU_VIEWPORT_MARGIN)
+      const openUp = availableBelow < 160 && availableAbove > availableBelow
+      const maxHeight = Math.max(
+        40,
+        Math.min(
+          PROXY_MENU_MAX_HEIGHT,
+          openUp ? availableAbove : availableBelow,
+        ),
+      )
+
+      menu.style.left = `${rect.left}px`
+      menu.style.width = `${rect.width}px`
+      menu.style.maxHeight = `${maxHeight}px`
+      if (openUp) {
+        menu.style.top = 'auto'
+        menu.style.bottom = `${viewportHeight - rect.top}px`
+      } else {
+        menu.style.bottom = 'auto'
+        menu.style.top = `${rect.bottom}px`
+      }
+
+      if (!scrollIntoView) return
+      const list = listRef.current
+      const item =
+        list?.querySelector<HTMLElement>(
+          '[aria-selected="true"]:not([aria-disabled="true"])',
+        ) ??
+        list?.querySelector<HTMLElement>(
+          '[role="option"]:not([aria-disabled="true"])',
+        )
+      if (!item) return
+      // Position first so focusing the selected row does not scroll the page.
+      item.focus({ preventScroll: true })
+      const itemRect = item.getBoundingClientRect()
+      const menuRect = menu.getBoundingClientRect()
+      menu.scrollTop +=
+        itemRect.top -
+        menuRect.top -
+        (menu.clientHeight - item.offsetHeight) / 2
+    }
+
+    const scrollIntoView = !alignedRef.current
+    alignedRef.current = true
+    place(scrollIntoView)
+
+    const onResize = () => place(false)
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && menu.contains(event.target)) return
+      place(false)
+    }
+    window.addEventListener('resize', onResize)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -294,7 +323,15 @@ const PersistentSelect = ({
       onClickAway={(event) => {
         if (!open) return
         const target = event.target
-        if (target instanceof Node && keepOpenRef.current?.contains(target)) {
+        if (!(target instanceof Node)) {
+          onOpenChange(false)
+          return
+        }
+        if (
+          anchorRef.current?.contains(target) ||
+          menuRef.current?.contains(target) ||
+          keepOpenRef.current?.contains(target)
+        ) {
           return
         }
         onOpenChange(false)
@@ -336,6 +373,8 @@ const PersistentSelect = ({
               }
             }}
             sx={{
+              position: 'relative',
+              zIndex: 1,
               width: '100%',
               height: 40,
               px: 1.75,
@@ -384,37 +423,42 @@ const PersistentSelect = ({
           </Box>
         </Box>
 
-        <Popper
-          open={open}
-          anchorEl={anchorRef.current}
-          placement="bottom-start"
-          modifiers={proxyMenuModifiers}
-          popperOptions={popperOptions}
-          sx={{
-            visibility: 'hidden',
-            zIndex: (theme) => theme.zIndex.modal,
-          }}
-        >
-          <Paper
-            elevation={8}
-            sx={{
-              maxHeight: `var(--proxy-menu-max-height, ${PROXY_MENU_MAX_HEIGHT}px)`,
-              overflow: 'auto',
-            }}
-          >
-            <MenuList
-              ref={listRef}
-              id={listboxId}
-              role="listbox"
-              aria-labelledby={labelId}
-              variant="selectedMenu"
+        {open &&
+          createPortal(
+            <Paper
+              ref={menuRef}
+              elevation={8}
+              sx={{
+                position: 'fixed',
+                zIndex: (theme) => theme.zIndex.modal,
+                overflow: 'auto',
+              }}
             >
-              {open && renderOptions()}
-            </MenuList>
-          </Paper>
-        </Popper>
+              <MenuList
+                ref={listRef}
+                id={listboxId}
+                role="listbox"
+                aria-labelledby={labelId}
+                variant="selectedMenu"
+              >
+                {renderOptions()}
+              </MenuList>
+            </Paper>,
+            document.body,
+          )}
       </Box>
     </ClickAwayListener>
+  )
+}
+
+const DelayChip = ({ delay }: { delay: number }) => {
+  if (delay === -2) return <CircularProgress size={16} />
+  return (
+    <Chip
+      size="small"
+      label={delayManager.formatDelay(delay)}
+      color={convertDelayColor(delay)}
+    />
   )
 }
 
@@ -453,11 +497,7 @@ const PersistentProxySelect = ({
           }}
         >
           <Typography noWrap>{selectedName}</Typography>
-          <Chip
-            size="small"
-            label={delayManager.formatDelay(selectedDelay)}
-            color={convertDelayColor(selectedDelay)}
-          />
+          <DelayChip delay={selectedDelay} />
           {fixedProxyInUsed && (
             <span
               style={{
@@ -517,16 +557,7 @@ const PersistentProxySelect = ({
                 {option.name}
               </Typography>
               {!option.disabled && (
-                <Chip
-                  size="small"
-                  label={delayManager.formatDelay(delay)}
-                  color={convertDelayColor(delay)}
-                  sx={{
-                    minWidth: '60px',
-                    height: '22px',
-                    flexShrink: 0,
-                  }}
-                />
+                <DelayChip delay={delay} />
               )}
             </MenuItem>
           )
@@ -619,6 +650,9 @@ export const CurrentProxyCard = () => {
   })
 
   const [selectedGroupName, setSelectedGroupName] = useState('')
+  const groupTesting = useGroupTesting(selectedGroupName)
+  const pendingSelection = usePendingProxySelection()
+  const selectingProxy = pendingSelection?.groupName === selectedGroupName
   const [openSelect, setOpenSelect] = useState<OpenSelect>(null)
 
   useEffect(() => {
@@ -983,7 +1017,9 @@ export const CurrentProxyCard = () => {
         <Tooltip
           title={
             currentProxy
-              ? `${signalInfo.text}: ${delayManager.formatDelay(currentDelay)}`
+              ? currentDelay === -2
+                ? signalInfo.text
+                : `${signalInfo.text}: ${delayManager.formatDelay(currentDelay)}`
               : t('home.components.currentProxy.status.noProxyNode')
           }
         >
@@ -1004,12 +1040,20 @@ export const CurrentProxyCard = () => {
                 size="small"
                 color="inherit"
                 onClick={handleCheckDelay}
-                disabled={isDirectMode || unsortedProxyOptions.length === 0}
+                disabled={
+                  groupTesting ||
+                  isDirectMode ||
+                  unsortedProxyOptions.length === 0
+                }
                 aria-label={t(
                   'home.components.currentProxy.actions.refreshDelay',
                 )}
               >
-                <NetworkCheckRounded />
+                {groupTesting ? (
+                  <CircularProgress size={18} color="inherit" />
+                ) : (
+                  <NetworkCheckRounded />
+                )}
               </IconButton>
             </span>
           </Tooltip>
@@ -1051,10 +1095,13 @@ export const CurrentProxyCard = () => {
             }}
           >
             <Box>
-              <Typography variant="body1" sx={{ fontWeight: 'medium' }}>
-                {currentProxy?.name ??
-                  t('home.components.currentProxy.labels.noActiveNode')}
-              </Typography>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                <Typography variant="body1" sx={{ fontWeight: 'medium' }}>
+                  {currentProxy?.name ??
+                    t('home.components.currentProxy.labels.noActiveNode')}
+                </Typography>
+                {selectingProxy && <CircularProgress size={14} />}
+              </Box>
 
               <Box
                 sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap' }}
@@ -1101,11 +1148,7 @@ export const CurrentProxyCard = () => {
             </Box>
 
             {currentProxy && !isDirectMode && (
-              <Chip
-                size="small"
-                label={delayManager.formatDelay(currentDelay)}
-                color={convertDelayColor(currentDelay)}
-              />
+              <DelayChip delay={currentDelay} />
             )}
           </Box>
           <Box sx={{ mb: 1.5 }}>

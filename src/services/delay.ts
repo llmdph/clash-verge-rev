@@ -53,6 +53,28 @@ class DelayManager {
   >()
   // Suppress sort notifications until every measurement in a group batch settles.
   private activeBatches = new Map<string, number>()
+  private testingListeners = new Set<() => void>()
+
+  private notifyTesting() {
+    this.testingListeners.forEach((listener) => {
+      try {
+        listener()
+      } catch (error) {
+        console.error('[DelayManager] notify testing failed', error)
+      }
+    })
+  }
+
+  isGroupTesting(group: string) {
+    return (this.activeBatches.get(group) ?? 0) > 0
+  }
+
+  subscribeTesting(listener: () => void) {
+    this.testingListeners.add(listener)
+    return () => {
+      this.testingListeners.delete(listener)
+    }
+  }
 
   private pendingItemUpdates = new Map<string, DelayUpdate[]>()
   private pendingGroupUpdates = new Set<string>()
@@ -366,6 +388,7 @@ class DelayManager {
       `[DelayManager] 批量测试延迟开始，组: ${group}, 数量: ${proxies.length}, 并发数: ${concurrency}`,
     )
     this.activeBatches.set(group, (this.activeBatches.get(group) ?? 0) + 1)
+    this.notifyTesting()
     proxies.forEach((member) => {
       this.setDelay(member, group, -2)
     })
@@ -420,6 +443,7 @@ class DelayManager {
         this.activeBatches.delete(group)
         this.queueGroupNotification(group)
       }
+      this.notifyTesting()
     }
     const totalTime = Date.now() - startTime
     debugLog(

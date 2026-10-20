@@ -29,7 +29,7 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { BaseSearchBox, MonacoEditor, Switch } from '@/components/base'
+import { AsyncButton, BaseSearchBox, MonacoEditor, Switch } from '@/components/base'
 import { RuleItem } from '@/components/profile/rule-item'
 import { readProfileFile, saveProfileFile } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
@@ -830,9 +830,9 @@ export const RulesEditorViewer = (props: Props) => {
           {t('shared.actions.cancel')}
         </Button>
 
-        <Button onClick={handleSave} variant="contained">
+        <AsyncButton onClick={handleSave} variant="contained">
           {t('shared.actions.save')}
-        </Button>
+        </AsyncButton>
       </DialogActions>
     </Dialog>
   )

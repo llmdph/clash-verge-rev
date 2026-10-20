@@ -6,6 +6,7 @@ import {
   OpenInNewRounded,
 } from '@mui/icons-material'
 import {
+  CircularProgress,
   Divider,
   IconButton,
   Stack,
@@ -36,6 +37,19 @@ export const WebUIItem = (props: Props) => {
 
   const [editing, setEditing] = useState(false)
   const [editValue, setEditValue] = useState(value)
+  const [pending, setPending] = useState<string | null>(null)
+  const run = async (
+    key: string,
+    task?: () => void | Promise<unknown>,
+  ) => {
+    if (!task || pending) return
+    setPending(key)
+    try {
+      await task()
+    } finally {
+      setPending(null)
+    }
+  }
   const { t } = useTranslation()
 
   const highlightedParts = useMemo(() => {
@@ -68,12 +82,19 @@ export const WebUIItem = (props: Props) => {
             size="small"
             title={t('shared.actions.save')}
             color="inherit"
+            disabled={pending !== null}
             onClick={() => {
-              onChange(editValue)
-              setEditing(false)
+              void run('save', async () => {
+                await onChange(editValue)
+                setEditing(false)
+              })
             }}
           >
-            <CheckRounded fontSize="inherit" />
+            {pending === 'save' ? (
+              <CircularProgress size={16} color="inherit" />
+            ) : (
+              <CheckRounded fontSize="inherit" />
+            )}
           </IconButton>
           <IconButton
             size="small"
@@ -133,9 +154,14 @@ export const WebUIItem = (props: Props) => {
           size="small"
           title={t('settings.modals.webUI.actions.openUrl')}
           color="inherit"
-          onClick={() => onOpenUrl?.(value)}
+          disabled={pending !== null}
+          onClick={() => void run('open', () => onOpenUrl?.(value))}
         >
-          <OpenInNewRounded fontSize="inherit" />
+          {pending === 'open' ? (
+            <CircularProgress size={16} color="inherit" />
+          ) : (
+            <OpenInNewRounded fontSize="inherit" />
+          )}
         </IconButton>
         <IconButton
           size="small"
@@ -152,9 +178,14 @@ export const WebUIItem = (props: Props) => {
           size="small"
           title={t('shared.actions.delete')}
           color="inherit"
-          onClick={onDelete}
+          disabled={pending !== null}
+          onClick={() => void run('delete', onDelete)}
         >
-          <DeleteRounded fontSize="inherit" />
+          {pending === 'delete' ? (
+            <CircularProgress size={16} color="inherit" />
+          ) : (
+            <DeleteRounded fontSize="inherit" />
+          )}
         </IconButton>
       </Stack>
       <Divider />

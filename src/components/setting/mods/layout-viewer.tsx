@@ -1,6 +1,5 @@
 import {
   Box,
-  Button,
   InputAdornment,
   List,
   ListItem,
@@ -17,7 +16,13 @@ import { exists } from '@tauri-apps/plugin-fs'
 import { forwardRef, useEffect, useImperativeHandle, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { BaseDialog, DialogRef, Switch, TooltipIcon } from '@/components/base'
+import {
+  AsyncButton,
+  BaseDialog,
+  DialogRef,
+  Switch,
+  TooltipIcon,
+} from '@/components/base'
 import { DEFAULT_HOVER_DELAY } from '@/components/proxy/proxy-group-navigator'
 import { useVerge } from '@/hooks/use-verge'
 import { useWindowDecorations } from '@/hooks/use-window'
@@ -511,7 +516,7 @@ export const LayoutViewer = forwardRef<DialogRef>((_, ref) => {
             onChange={(e) => onChangeData({ common_tray_icon: e })}
             onGuard={(e) => patchVerge({ common_tray_icon: e })}
           >
-            <Button
+            <AsyncButton
               variant="outlined"
               size="small"
               startIcon={
@@ -550,7 +555,7 @@ export const LayoutViewer = forwardRef<DialogRef>((_, ref) => {
               {verge?.common_tray_icon
                 ? t('shared.actions.clear')
                 : t('settings.components.verge.basic.actions.browse')}
-            </Button>
+            </AsyncButton>
           </GuardState>
         </Item>
 
@@ -566,7 +571,7 @@ export const LayoutViewer = forwardRef<DialogRef>((_, ref) => {
             onChange={(e) => onChangeData({ sysproxy_tray_icon: e })}
             onGuard={(e) => patchVerge({ sysproxy_tray_icon: e })}
           >
-            <Button
+            <AsyncButton
               variant="outlined"
               size="small"
               startIcon={
@@ -605,7 +610,7 @@ export const LayoutViewer = forwardRef<DialogRef>((_, ref) => {
               {verge?.sysproxy_tray_icon
                 ? t('shared.actions.clear')
                 : t('settings.components.verge.basic.actions.browse')}
-            </Button>
+            </AsyncButton>
           </GuardState>
         </Item>
 
@@ -619,7 +624,7 @@ export const LayoutViewer = forwardRef<DialogRef>((_, ref) => {
             onChange={(e) => onChangeData({ tun_tray_icon: e })}
             onGuard={(e) => patchVerge({ tun_tray_icon: e })}
           >
-            <Button
+            <AsyncButton
               variant="outlined"
               size="small"
               startIcon={
@@ -655,7 +660,7 @@ export const LayoutViewer = forwardRef<DialogRef>((_, ref) => {
               {verge?.tun_tray_icon
                 ? t('shared.actions.clear')
                 : t('settings.components.verge.basic.actions.browse')}
-            </Button>
+            </AsyncButton>
           </GuardState>
         </Item>
       </List>

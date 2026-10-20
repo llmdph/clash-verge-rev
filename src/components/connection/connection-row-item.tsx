@@ -1,7 +1,7 @@
 import { CloseRounded } from '@mui/icons-material'
-import { IconButton } from '@mui/material'
+import { CircularProgress, IconButton } from '@mui/material'
 import { useLockFn } from 'ahooks'
-import { memo, useCallback } from 'react'
+import { memo, useCallback, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { closeConnection } from 'tauri-plugin-mihomo-api'
 
@@ -72,7 +72,15 @@ const actionStyle = {
 export const ConnectionRowItem = memo(
   function ConnectionRowItem({ row, closed, onShowDetail }: Props) {
     const { t } = useTranslation()
-    const onDelete = useLockFn(async () => closeConnection(row.id))
+    const [closing, setClosing] = useState(false)
+    const onDelete = useLockFn(async () => {
+      setClosing(true)
+      try {
+        await closeConnection(row.id)
+      } finally {
+        setClosing(false)
+      }
+    })
     const handleShowDetail = useCallback(
       () => onShowDetail(row.id),
       [onShowDetail, row.id],
@@ -103,11 +111,16 @@ export const ConnectionRowItem = memo(
             size="small"
             color="inherit"
             onClick={onDelete}
+            disabled={closing}
             title={t('connections.components.actions.closeConnection')}
             aria-label={t('connections.components.actions.closeConnection')}
             sx={actionStyle}
           >
-            <CloseRounded fontSize="small" />
+            {closing ? (
+              <CircularProgress size={16} color="inherit" />
+            ) : (
+              <CloseRounded fontSize="small" />
+            )}
           </IconButton>
         )}
       </div>

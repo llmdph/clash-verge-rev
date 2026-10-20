@@ -13,6 +13,10 @@ import {
 import { useVerge } from '@/hooks/use-verge'
 import { syncTrayProxySelection } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
+import {
+  getPendingProxySelection,
+  setPendingProxySelection,
+} from '@/services/proxy-selection-pending'
 import { debugLog } from '@/utils/debug'
 
 // 缓存连接清理
@@ -107,6 +111,16 @@ export const useProxySelection = (options: ProxySelectionOptions = {}) => {
           error,
         )
         onError?.(error)
+      } finally {
+        const queued = pendingRequestRef.current
+        const current = getPendingProxySelection()
+        if (
+          !queued &&
+          current?.groupName === groupName &&
+          current.proxyName === proxyName
+        ) {
+          setPendingProxySelection(null)
+        }
       }
     },
     [
@@ -145,6 +159,7 @@ export const useProxySelection = (options: ProxySelectionOptions = {}) => {
       previousProxy?: string,
       fixed?: string,
     ) => {
+      setPendingProxySelection({ groupName, proxyName })
       pendingRequestRef.current = {
         groupName,
         proxyName,

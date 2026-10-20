@@ -1,6 +1,5 @@
 import {
   Box,
-  Button,
   List,
   ListItem,
   ListItemText,
@@ -13,6 +12,7 @@ import { useImperativeHandle, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
+  AsyncButton,
   BaseDialog,
   BaseSplitChipEditor,
   TooltipIcon,
@@ -147,7 +147,7 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
       title={
         <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 1 }}>
           <Typography variant="h6">{t('settings.modals.tun.title')}</Typography>
-          <Button
+          <AsyncButton
             variant="outlined"
             size="small"
             onClick={async () => {
@@ -188,7 +188,7 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
             }}
           >
             {t('shared.actions.resetToDefault')}
-          </Button>
+          </AsyncButton>
         </Box>
       }
       contentSx={{ width: 450 }}

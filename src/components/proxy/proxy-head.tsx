@@ -11,11 +11,12 @@ import {
   SortByAlphaRounded,
   SortRounded,
 } from '@mui/icons-material'
-import { Box, IconButton, type SxProps } from '@mui/material'
+import { Box, CircularProgress, IconButton, type SxProps } from '@mui/material'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { BaseSearchBox } from '@/components/base'
+import { useGroupTesting } from '@/hooks/use-group-testing'
 import { useVerge } from '@/hooks/use-verge'
 import delayManager from '@/services/delay'
 import { showNotice } from '@/services/notice-service'
@@ -59,6 +60,7 @@ export const ProxyHead = ({
   } = headState
 
   const { t } = useTranslation()
+  const testing = useGroupTesting(groupName)
   const [autoFocus, setAutoFocus] = useState(false)
 
   useEffect(() => {
@@ -94,6 +96,7 @@ export const ProxyHead = ({
         size="small"
         color="inherit"
         title={t('proxies.page.tooltips.delayCheck')}
+        disabled={testing}
         onClick={() => {
           debugLog(`[ProxyHead] 点击延迟测试按钮，组: ${groupName}`)
           // Remind the user that it is custom test url
@@ -108,7 +111,11 @@ export const ProxyHead = ({
           onCheckDelay()
         }}
       >
-        <NetworkCheckRounded />
+        {testing ? (
+          <CircularProgress size={20} color="inherit" />
+        ) : (
+          <NetworkCheckRounded />
+        )}
       </IconButton>
 
       <IconButton

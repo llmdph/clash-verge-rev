@@ -20,6 +20,7 @@ import { useTranslation } from 'react-i18next'
 import { closeAllConnections } from 'tauri-plugin-mihomo-api'
 
 import {
+  AsyncButton,
   BaseEmpty,
   BasePage,
   BaseSearchBox,
@@ -211,11 +212,11 @@ const ConnectionsPage = () => {
               <TableChartRounded titleAccess={t('shared.actions.tableView')} />
             )}
           </IconButton>
-          <Button size="small" variant="contained" onClick={onCloseAll}>
+          <AsyncButton size="small" variant="contained" onClick={onCloseAll}>
             <span style={{ whiteSpace: 'nowrap' }}>
               {t('shared.actions.closeAll')}
             </span>
-          </Button>
+          </AsyncButton>
         </Box>
       }
     >

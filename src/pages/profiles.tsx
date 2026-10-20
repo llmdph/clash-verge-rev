@@ -16,7 +16,15 @@ import {
   RefreshRounded,
   TextSnippetOutlined,
 } from '@mui/icons-material'
-import { Box, Button, Divider, Grid, IconButton, Stack } from '@mui/material'
+import {
+  Box,
+  Button,
+  CircularProgress,
+  Divider,
+  Grid,
+  IconButton,
+  Stack,
+} from '@mui/material'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { readText } from '@tauri-apps/plugin-clipboard-manager'
 import { readTextFile } from '@tauri-apps/plugin-fs'
@@ -86,6 +94,9 @@ const ProfilePage = () => {
   const [disabled, setDisabled] = useState(false)
   const [profileDndRevision, setProfileDndRevision] = useState(0)
   const [activatings, setActivatings] = useState<string[]>([])
+  const [updatingAll, setUpdatingAll] = useState(false)
+  const [reactivating, setReactivating] = useState(false)
+  const [emergencyRefreshing, setEmergencyRefreshing] = useState(false)
   const [switchTarget, setSwitchTarget] = useState<string | null>(null)
   const [visibleSwitchingProfile, setVisibleSwitchingProfile] = useState<
     string | null
@@ -584,7 +595,12 @@ const ProfilePage = () => {
       .filter((uid) => !loadingCache.has(uid))
 
     setLoadingProfiles(target, true)
-    await runProfileUpdates(target)
+    setUpdatingAll(true)
+    try {
+      await runProfileUpdates(target)
+    } finally {
+      setUpdatingAll(false)
+    }
   })
 
   const onCopyLink = async () => {
@@ -715,8 +731,13 @@ const ProfilePage = () => {
                 color="inherit"
                 title={t('profiles.page.actions.updateAll')}
                 onClick={onUpdateAll}
+                disabled={updatingAll}
               >
-                <RefreshRounded />
+                {updatingAll ? (
+                  <CircularProgress size={18} color="inherit" />
+                ) : (
+                  <RefreshRounded />
+                )}
               </IconButton>
 
               <IconButton
@@ -732,9 +753,17 @@ const ProfilePage = () => {
                 size="small"
                 color="primary"
                 title={t('profiles.page.actions.reactivate')}
-                onClick={() => onEnhance(true)}
+                disabled={reactivating}
+                onClick={() => {
+                  setReactivating(true)
+                  void onEnhance(true).finally(() => setReactivating(false))
+                }}
               >
-                <LocalFireDepartmentRounded />
+                {reactivating ? (
+                  <CircularProgress size={18} color="inherit" />
+                ) : (
+                  <LocalFireDepartmentRounded />
+                )}
               </IconButton>
 
               {/* 故障检测和紧急恢复按钮 */}
@@ -745,9 +774,17 @@ const ProfilePage = () => {
                   title={t(
                     'profiles.page.feedback.tooltips.forceRefreshStaleData',
                   )}
-                  onClick={onEmergencyRefresh}
+                  disabled={emergencyRefreshing}
+                  onClick={() => {
+                    setEmergencyRefreshing(true)
+                    void onEmergencyRefresh().finally(() =>
+                      setEmergencyRefreshing(false),
+                    )
+                  }}
                   sx={{
-                    animation: 'pulse 2s infinite',
+                    animation: emergencyRefreshing
+                      ? 'none'
+                      : 'pulse 2s infinite',
                     '@keyframes pulse': {
                       '0%': { opacity: 1 },
                       '50%': { opacity: 0.5 },
@@ -755,7 +792,11 @@ const ProfilePage = () => {
                     },
                   }}
                 >
-                  <ClearRounded />
+                  {emergencyRefreshing ? (
+                    <CircularProgress size={18} color="inherit" />
+                  ) : (
+                    <ClearRounded />
+                  )}
                 </IconButton>
               )}
             </>

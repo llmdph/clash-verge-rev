@@ -7,7 +7,7 @@ import {
   type SxProps,
   type Theme,
 } from '@mui/material'
-import { ReactNode } from 'react'
+import { ReactNode, useState } from 'react'
 
 interface Props {
   title: ReactNode
@@ -21,7 +21,7 @@ interface Props {
   contentSx?: SxProps<Theme>
   children?: ReactNode
   loading?: boolean
-  onOk?: () => void
+  onOk?: () => void | Promise<void>
   onCancel?: () => void
   onClose?: () => void
 }
@@ -47,10 +47,26 @@ export const BaseDialog: React.FC<Props> = ({
   onCancel,
   onClose,
 }) => {
+  const [pending, setPending] = useState(false)
+  const busy = Boolean(loading) || pending
+
+  const handleOk = () => {
+    if (!onOk || busy) return
+    const result = onOk()
+    if (
+      result == null ||
+      typeof (result as Promise<void>).then !== 'function'
+    ) {
+      return
+    }
+    setPending(true)
+    void Promise.resolve(result).finally(() => setPending(false))
+  }
+
   return (
     <Dialog
       open={open}
-      onClose={onClose}
+      onClose={busy ? () => undefined : onClose}
       disableEnforceFocus={disableEnforceFocus}
     >
       <DialogTitle>{title}</DialogTitle>
@@ -60,12 +76,17 @@ export const BaseDialog: React.FC<Props> = ({
       {!disableFooter && (
         <DialogActions>
           {!disableCancel && (
-            <Button variant="outlined" onClick={onCancel}>
+            <Button variant="outlined" onClick={onCancel} disabled={busy}>
               {cancelBtn}
             </Button>
           )}
           {!disableOk && (
-            <Button loading={loading} variant="contained" onClick={onOk}>
+            <Button
+              loading={busy}
+              disabled={disableOk}
+              variant="contained"
+              onClick={handleOk}
+            >
               {okBtn}
             </Button>
           )}

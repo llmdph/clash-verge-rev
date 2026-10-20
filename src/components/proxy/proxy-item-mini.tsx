@@ -1,8 +1,16 @@
 import { CheckCircleOutlineRounded } from '@mui/icons-material'
-import { alpha, Box, ListItemButton, styled, Typography } from '@mui/material'
+import {
+  alpha,
+  Box,
+  CircularProgress,
+  ListItemButton,
+  styled,
+  Typography,
+} from '@mui/material'
 import { useTranslation } from 'react-i18next'
 
 import { BaseLoading } from '@/components/base'
+import { usePendingProxySelection } from '@/hooks/use-pending-proxy-selection'
 import { useProxyDelayState } from '@/hooks/use-proxy-delay-state'
 import delayManager from '@/services/delay'
 import {
@@ -25,6 +33,10 @@ export const ProxyItemMini = (props: Props) => {
   const details = memberDetails(member)
   const unresolved = member.kind === 'unresolved'
   const name = member.ref.name
+  const pendingSelection = usePendingProxySelection()
+  const selecting =
+    pendingSelection?.groupName === group.name &&
+    pendingSelection.proxyName === name
   const type = unresolved ? member.ref.reason : (details?.type ?? '')
   const now = member.kind === 'group' ? member.group.now : undefined
 
@@ -157,6 +169,7 @@ export const ProxyItemMini = (props: Props) => {
       <Box
         sx={{ ml: 0.5, color: 'primary.main', display: isPreset ? 'none' : '' }}
       >
+        {selecting && <CircularProgress size={14} sx={{ mr: 0.5 }} />}
         {!unresolved && delayValue === -2 && (
           <Widget>
             <BaseLoading />

@@ -6,7 +6,14 @@ import {
   ExtensionOutlined,
   PauseCircleOutlined,
 } from '@mui/icons-material'
-import { Typography, Stack, Divider, Chip, IconButton } from '@mui/material'
+import {
+  Typography,
+  Stack,
+  Divider,
+  Chip,
+  IconButton,
+  CircularProgress,
+} from '@mui/material'
 import { useLockFn } from 'ahooks'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -37,6 +44,9 @@ export const SystemInfoCard = () => {
   const { checkUpdate: triggerCheckUpdate, lastCheckUpdate } = useUpdate(true)
 
   const [osInfo, setOsInfo] = useState('')
+  const [autoLaunchPending, setAutoLaunchPending] = useState(false)
+  const [modePending, setModePending] = useState(false)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
 
   const lastCheckUpdateText = useMemo(
     () => (lastCheckUpdate ? new Date(lastCheckUpdate).toLocaleString() : '-'),
@@ -78,17 +88,25 @@ export const SystemInfoCard = () => {
 
   const toggleAutoLaunch = useCallback(async () => {
     if (!verge) return
+    setAutoLaunchPending(true)
     try {
       await patchVerge({ enable_auto_launch: !verge.enable_auto_launch })
     } catch (err) {
       console.error('切换开机自启动状态失败:', err)
+    } finally {
+      setAutoLaunchPending(false)
     }
   }, [verge, patchVerge])
 
   const handleRunningModeClick = useCallback(async () => {
     if (isSidecarMode || (isAdminMode && isSidecarMode)) {
-      await installServiceAndRestartCore()
-      await mutateSystemState()
+      setModePending(true)
+      try {
+        await installServiceAndRestartCore()
+        await mutateSystemState()
+      } finally {
+        setModePending(false)
+      }
     }
   }, [
     isSidecarMode,
@@ -98,6 +116,7 @@ export const SystemInfoCard = () => {
   ])
 
   const onCheckUpdate = useLockFn(async () => {
+    setCheckingUpdate(true)
     try {
       const result = await triggerCheckUpdate()
       const info = result.data
@@ -112,6 +131,8 @@ export const SystemInfoCard = () => {
     } catch (err) {
       console.warn('update check failed:', err)
       showNotice.warning(err)
+    } finally {
+      setCheckingUpdate(false)
     }
   })
 
@@ -234,18 +255,22 @@ export const SystemInfoCard = () => {
             {t('home.components.systemInfo.fields.autoLaunch')}
           </Typography>
           <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-            <Chip
-              size="small"
-              label={
-                autoLaunchEnabled
-                  ? t('shared.statuses.enabled')
-                  : t('shared.statuses.disabled')
-              }
-              color={autoLaunchEnabled ? 'success' : 'default'}
-              variant={autoLaunchEnabled ? 'filled' : 'outlined'}
-              onClick={toggleAutoLaunch}
-              sx={{ cursor: 'pointer' }}
-            />
+            {autoLaunchPending ? (
+              <CircularProgress size={18} />
+            ) : (
+              <Chip
+                size="small"
+                label={
+                  autoLaunchEnabled
+                    ? t('shared.statuses.enabled')
+                    : t('shared.statuses.disabled')
+                }
+                color={autoLaunchEnabled ? 'success' : 'default'}
+                variant={autoLaunchEnabled ? 'filled' : 'outlined'}
+                onClick={() => void toggleAutoLaunch()}
+                sx={{ cursor: 'pointer' }}
+              />
+            )}
           </Stack>
         </Stack>
         <Divider />
@@ -261,7 +286,11 @@ export const SystemInfoCard = () => {
             onClick={handleRunningModeClick}
             sx={{ ...runningModeStyle, fontWeight: 'medium' }}
           >
-            {getModeIcon()}
+            {modePending ? (
+              <CircularProgress size={16} />
+            ) : (
+              getModeIcon()
+            )}
             {getModeText()}
           </Typography>
         </Stack>
@@ -272,14 +301,20 @@ export const SystemInfoCard = () => {
           </Typography>
           <Typography
             variant="body2"
-            onClick={onCheckUpdate}
+            onClick={() => {
+              if (!checkingUpdate) void onCheckUpdate()
+            }}
             sx={{
-              cursor: 'pointer',
+              cursor: checkingUpdate ? 'progress' : 'pointer',
               textDecoration: 'underline',
               fontWeight: 'medium',
-              '&:hover': { opacity: 0.7 },
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 0.75,
+              '&:hover': { opacity: checkingUpdate ? 1 : 0.7 },
             }}
           >
+            {checkingUpdate && <CircularProgress size={14} />}
             {lastCheckUpdateText}
           </Typography>
         </Stack>

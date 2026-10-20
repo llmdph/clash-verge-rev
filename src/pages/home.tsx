@@ -16,6 +16,7 @@ import {
   DialogTitle,
   FormControlLabel,
   FormGroup,
+  CircularProgress,
   Grid,
   IconButton,
   Skeleton,
@@ -237,6 +238,7 @@ const HomePage = () => {
 
   // 设置弹窗的状态
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [enteringLite, setEnteringLite] = useState(false)
 
   // 卡片显示状态
   const homeCards =
@@ -328,16 +330,26 @@ const HomePage = () => {
         <Box sx={{ display: 'flex', alignItems: 'center' }}>
           <Tooltip title={t('home.page.tooltips.lightweightMode')} arrow>
             <IconButton
-              onClick={async () =>
-                await mutate(() => entry_lightweight_mode(), {
-                  id: 'entry-lightweight-mode',
-                  errorNotice: false,
-                })
-              }
+              disabled={enteringLite}
+              onClick={async () => {
+                setEnteringLite(true)
+                try {
+                  await mutate(() => entry_lightweight_mode(), {
+                    id: 'entry-lightweight-mode',
+                    errorNotice: false,
+                  })
+                } finally {
+                  setEnteringLite(false)
+                }
+              }}
               size="small"
               color="inherit"
             >
-              <HistoryEduOutlined />
+              {enteringLite ? (
+                <CircularProgress size={18} color="inherit" />
+              ) : (
+                <HistoryEduOutlined />
+              )}
             </IconButton>
           </Tooltip>
           <Tooltip title={t('home.page.tooltips.manual')} arrow>

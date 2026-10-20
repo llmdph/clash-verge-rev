@@ -1,10 +1,10 @@
 import { ContentCopyRounded } from '@mui/icons-material'
-import { Button, Input, MenuItem, Select } from '@mui/material'
+import { Input, MenuItem, Select } from '@mui/material'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { DialogRef, TooltipIcon } from '@/components/base'
+import { AsyncButton, DialogRef, TooltipIcon } from '@/components/base'
 import { useVerge } from '@/hooks/use-verge'
 import { navigationItems } from '@/pages/_navigation-meta'
 import { copyClashEnv } from '@/services/cmds'
@@ -227,7 +227,7 @@ const SettingVergeBasic = ({ onError }: Props) => {
             sx={{ width: 230 }}
             endAdornment={
               <>
-                <Button
+                <AsyncButton
                   onClick={async () => {
                     const selected = await open({
                       directory: false,
@@ -246,16 +246,16 @@ const SettingVergeBasic = ({ onError }: Props) => {
                   }}
                 >
                   {t('settings.components.verge.basic.actions.browse')}
-                </Button>
+                </AsyncButton>
                 {startup_script && (
-                  <Button
+                  <AsyncButton
                     onClick={async () => {
                       onChangeData({ startup_script: '' })
                       patchVerge({ startup_script: '' })
                     }}
                   >
                     {t('shared.actions.clear')}
-                  </Button>
+                  </AsyncButton>
                 )}
               </>
             }

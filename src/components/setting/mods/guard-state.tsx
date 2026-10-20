@@ -1,4 +1,11 @@
-import { createElement, isValidElement, ReactNode, useRef } from 'react'
+import { Box, CircularProgress } from '@mui/material'
+import {
+  createElement,
+  isValidElement,
+  type ReactNode,
+  useRef,
+  useState,
+} from 'react'
 
 import noop from '@/utils/noop'
 
@@ -31,9 +38,20 @@ export function GuardState<T>(props: Props<T>) {
   const saveRef = useRef(value)
   const lastRef = useRef(0)
   const timeRef = useRef<any>(undefined)
+  const [pending, setPending] = useState(false)
+  const indicate = onGuard !== noop
 
   if (!isValidElement(children)) {
     return children as any
+  }
+
+  const runGuard = async (next: T, prev: T) => {
+    if (indicate) setPending(true)
+    try {
+      await onGuard(next, prev)
+    } finally {
+      if (indicate) setPending(false)
+    }
   }
 
   const childProps = { ...(children.props as Record<string, any>) }
@@ -56,14 +74,14 @@ export function GuardState<T>(props: Props<T>) {
       lastRef.current = now
 
       if (waitTime <= 0) {
-        await onGuard(newValue, value!)
+        await runGuard(newValue, value!)
         lockRef.current = false
       } else {
         clearTimeout(timeRef.current)
 
         timeRef.current = setTimeout(async () => {
           try {
-            await onGuard(newValue, saveRef.current!)
+            await runGuard(newValue, saveRef.current!)
           } catch (err: any) {
             onChange(saveRef.current!)
             onCatch(err)
@@ -79,6 +97,16 @@ export function GuardState<T>(props: Props<T>) {
     }
   }
   const { children: nestedChildren, ...restProps } = childProps
+  const control = createElement(children.type, restProps, nestedChildren)
+  if (!pending) return control
 
-  return createElement(children.type, restProps, nestedChildren)
+  return (
+    <Box
+      component="span"
+      sx={{ display: 'inline-flex', alignItems: 'center', gap: 1 }}
+    >
+      <CircularProgress size={16} />
+      {control}
+    </Box>
+  )
 }

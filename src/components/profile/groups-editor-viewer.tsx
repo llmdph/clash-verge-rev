@@ -35,7 +35,7 @@ import {
 import { Controller, useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
-import { BaseSearchBox, MonacoEditor, Switch } from '@/components/base'
+import { AsyncButton, BaseSearchBox, MonacoEditor, Switch } from '@/components/base'
 import { GroupItem } from '@/components/profile/group-item'
 import {
   getNetworkInterfaces,
@@ -1113,9 +1113,9 @@ export const GroupsEditorViewer = (props: Props) => {
           {t('shared.actions.cancel')}
         </Button>
 
-        <Button onClick={handleSave} variant="contained">
+        <AsyncButton onClick={handleSave} variant="contained">
           {t('shared.actions.save')}
-        </Button>
+        </AsyncButton>
       </DialogActions>
     </Dialog>
   )

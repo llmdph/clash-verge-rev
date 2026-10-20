@@ -4,7 +4,14 @@ import {
   VisibilityOffOutlined,
   VisibilityOutlined,
 } from '@mui/icons-material'
-import { Box, Button, IconButton, Skeleton, Typography } from '@mui/material'
+import {
+  Box,
+  Button,
+  CircularProgress,
+  IconButton,
+  Skeleton,
+  Typography,
+} from '@mui/material'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { useEffect } from 'foxact/use-abortable-effect'
 import { useIntersection } from 'foxact/use-intersection'
@@ -76,7 +83,7 @@ type CountDownState = XOR<
 const IPInfoCardContainer = forwardRef<HTMLElement, React.PropsWithChildren>(
   ({ children }, ref) => {
     const { t } = useTranslation()
-    const { refetch: mutate } = useIPInfo()
+    const { refetch: mutate, isFetching } = useIPInfo()
 
     return (
       <EnhancedCard
@@ -85,8 +92,16 @@ const IPInfoCardContainer = forwardRef<HTMLElement, React.PropsWithChildren>(
         iconColor="info"
         ref={ref}
         action={
-          <IconButton size="small" onClick={() => mutate()}>
-            <RefreshOutlined />
+          <IconButton
+            size="small"
+            disabled={isFetching}
+            onClick={() => void mutate()}
+          >
+            {isFetching ? (
+              <CircularProgress size={18} color="inherit" />
+            ) : (
+              <RefreshOutlined />
+            )}
           </IconButton>
         }
       >
@@ -111,7 +126,8 @@ export const IpInfoCard = () => {
     remainingSeconds: IP_REFRESH_SECONDS,
   })
 
-  const { data: ipInfo, error, isLoading, refetch: mutate } = useIPInfo()
+  const { data: ipInfo, error, isLoading, isFetching, refetch: mutate } =
+    useIPInfo()
 
   const onCountdownTick = useEffectEvent(async () => {
     const now = Date.now()
@@ -226,7 +242,12 @@ export const IpInfoCard = () => {
               ? error.message
               : t('home.components.ipInfo.errors.load')}
           </Typography>
-          <Button onClick={() => mutate()} sx={{ mt: 2 }}>
+          <Button
+            loading={isFetching}
+            disabled={isFetching}
+            onClick={() => void mutate()}
+            sx={{ mt: 2 }}
+          >
             {t('shared.actions.retry')}
           </Button>
         </Box>

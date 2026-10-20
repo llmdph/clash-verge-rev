@@ -5,7 +5,7 @@ import {
   SettingsRounded,
   WarningRounded,
 } from '@mui/icons-material'
-import { Box, Typography, alpha, useTheme } from '@mui/material'
+import { Box, CircularProgress, Typography, alpha, useTheme } from '@mui/material'
 import { useLockFn } from 'ahooks'
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -56,6 +56,7 @@ const SwitchRow = ({
 }: SwitchRowProps) => {
   const theme = useTheme()
   const [checked, setChecked] = useState(active)
+  const [busy, setBusy] = useState(false)
   const pendingRef = useRef(false)
 
   if (pendingRef.current) {
@@ -66,6 +67,7 @@ const SwitchRow = ({
 
   const handleChange = (_: React.ChangeEvent, value: boolean) => {
     pendingRef.current = true
+    setBusy(true)
     setChecked(value)
     onToggle(value)
       .then((applied) => {
@@ -77,6 +79,7 @@ const SwitchRow = ({
       })
       .finally(() => {
         pendingRef.current = false
+        setBusy(false)
       })
   }
 
@@ -117,12 +120,15 @@ const SwitchRow = ({
         {extraIcons}
       </Box>
 
-      <Switch
-        edge="end"
-        disabled={disabled}
-        checked={checked}
-        onChange={handleChange}
-      />
+      <Box sx={{ display: 'flex', alignItems: 'center' }}>
+        {busy && <CircularProgress size={16} sx={{ mr: 1 }} />}
+        <Switch
+          edge="end"
+          disabled={disabled || busy}
+          checked={checked}
+          onChange={handleChange}
+        />
+      </Box>
     </Box>
   )
 }

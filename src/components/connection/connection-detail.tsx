@@ -1,10 +1,11 @@
-import { Box, Button, Snackbar, useTheme } from '@mui/material'
+import { Box, Snackbar, useTheme } from '@mui/material'
 import { useLockFn } from 'ahooks'
 import dayjs from 'dayjs'
 import { useCallback, useImperativeHandle, useState, type Ref } from 'react'
 import { useTranslation } from 'react-i18next'
 import { closeConnection } from 'tauri-plugin-mihomo-api'
 
+import { AsyncButton } from '@/components/base'
 import parseTraffic from '@/utils/parse-traffic'
 
 export interface ConnectionDetailRef {
@@ -149,16 +150,16 @@ const InnerConnectionDetail = ({ data, closed, onClose }: InnerProps) => {
 
       {!closed && (
         <Box sx={{ textAlign: 'right' }}>
-          <Button
+          <AsyncButton
             variant="contained"
             title={t('connections.components.actions.closeConnection')}
-            onClick={() => {
-              onDelete()
+            onClick={async () => {
+              await onDelete()
               onClose?.()
             }}
           >
             {t('connections.components.actions.closeConnection')}
-          </Button>
+          </AsyncButton>
         </Box>
       )}
     </Box>

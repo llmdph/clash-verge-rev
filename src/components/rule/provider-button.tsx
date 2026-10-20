@@ -21,6 +21,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { updateRuleProvider } from 'tauri-plugin-mihomo-api'
 
+import { AsyncButton } from '@/components/base'
 import { useAppRefreshers, useRulesData } from '@/providers/app-data-context'
 import { syncRuntimeProviders } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
@@ -154,13 +155,13 @@ export const ProviderButton = () => {
             <Typography variant="h6">
               {t('rules.page.provider.dialogTitle')}
             </Typography>
-            <Button
+            <AsyncButton
               variant="contained"
               size="small"
               onClick={updateAllProviders}
             >
               {t('rules.page.provider.actions.updateAll')}
-            </Button>
+            </AsyncButton>
           </Box>
         </DialogTitle>
 

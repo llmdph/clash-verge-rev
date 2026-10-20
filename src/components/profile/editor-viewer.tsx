@@ -10,6 +10,7 @@ import {
   ButtonGroup,
   Dialog,
   DialogActions,
+  CircularProgress,
   DialogContent,
   DialogTitle,
   IconButton,
@@ -19,7 +20,11 @@ import { useLockFn } from 'ahooks'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { BaseLoadingOverlay, MonacoEditor } from '@/components/base'
+import {
+  AsyncButton,
+  BaseLoadingOverlay,
+  MonacoEditor,
+} from '@/components/base'
 import { showNotice } from '@/services/notice-service'
 import { useThemeMode } from '@/services/states'
 import type { MonacoEditorInstance, MonacoMarker } from '@/types/monaco'
@@ -68,6 +73,9 @@ export const EditorViewer = ({
   const { t } = useTranslation()
   const themeMode = useThemeMode()
   const [isMaximized, setIsMaximized] = useState(false)
+  const [editorAction, setEditorAction] = useState<'paste' | 'format' | null>(
+    null,
+  )
   const editorRef = useRef<MonacoEditorInstance | null>(null)
 
   const resolvedTitle = title ?? t('profiles.components.menu.editFile')
@@ -108,6 +116,7 @@ export const EditorViewer = ({
   }
 
   const handlePaste = useLockFn(async () => {
+    setEditorAction('paste')
     try {
       if (readOnly || loading || !editorRef.current) return
 
@@ -132,15 +141,20 @@ export const EditorViewer = ({
       editorInstance.focus()
     } catch (error) {
       showNotice.error(error)
+    } finally {
+      setEditorAction(null)
     }
   })
 
   const handleFormat = useLockFn(async () => {
+    setEditorAction('format')
     try {
       if (loading) return
       await editorRef.current?.getAction('editor.action.formatDocument')?.run()
     } catch (error) {
       showNotice.error(error)
+    } finally {
+      setEditorAction(null)
     }
   })
 
@@ -267,24 +281,32 @@ export const EditorViewer = ({
             color="inherit"
             sx={{ display: readOnly ? 'none' : '' }}
             title={t('profiles.page.importForm.actions.paste')}
-            disabled={loading}
+            disabled={loading || editorAction !== null}
             onClick={() => {
               void handlePaste()
             }}
           >
-            <ContentPasteRounded fontSize="inherit" />
+            {editorAction === 'paste' ? (
+              <CircularProgress size={18} color="inherit" />
+            ) : (
+              <ContentPasteRounded fontSize="inherit" />
+            )}
           </IconButton>
           <IconButton
             size="medium"
             color="inherit"
             sx={{ display: readOnly ? 'none' : '' }}
             title={t('profiles.modals.editor.actions.format')}
-            disabled={loading}
+            disabled={loading || editorAction !== null}
             onClick={() => {
               void handleFormat()
             }}
           >
-            <FormatPaintRounded fontSize="inherit" />
+            {editorAction === 'format' ? (
+              <CircularProgress size={18} color="inherit" />
+            ) : (
+              <FormatPaintRounded fontSize="inherit" />
+            )}
           </IconButton>
           <IconButton
             size="medium"
@@ -317,15 +339,13 @@ export const EditorViewer = ({
           {t(readOnly ? 'shared.actions.close' : 'shared.actions.cancel')}
         </Button>
         {!readOnly && (
-          <Button
-            onClick={() => {
-              void handleSave()
-            }}
+          <AsyncButton
+            onClick={() => handleSave()}
             variant="contained"
             disabled={disableSave}
           >
             {t('shared.actions.save')}
-          </Button>
+          </AsyncButton>
         )}
       </DialogActions>
     </Dialog>

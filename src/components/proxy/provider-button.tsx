@@ -22,6 +22,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { updateProxyProvider } from 'tauri-plugin-mihomo-api'
 
+import { AsyncButton } from '@/components/base'
 import { useAppRefreshers, useProxiesData } from '@/providers/app-data-context'
 import { syncRuntimeProviders } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
@@ -171,14 +172,14 @@ export const ProviderButton = () => {
               {t('proxies.page.provider.title')}
             </Typography>
             <Box>
-              <Button
+              <AsyncButton
                 variant="contained"
                 size="small"
                 onClick={updateAllProviders}
                 aria-label={t('proxies.page.provider.actions.updateAll')}
               >
                 {t('proxies.page.provider.actions.updateAll')}
-              </Button>
+              </AsyncButton>
             </Box>
           </Box>
         </DialogTitle>

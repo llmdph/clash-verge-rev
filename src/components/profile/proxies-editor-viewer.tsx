@@ -27,7 +27,7 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { BaseSearchBox, MonacoEditor } from '@/components/base'
+import { AsyncButton, BaseSearchBox, MonacoEditor } from '@/components/base'
 import { ProxyItem } from '@/components/profile/proxy-item'
 import { readProfileFile, saveProfileFile } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
@@ -487,9 +487,9 @@ export const ProxiesEditorViewer = (props: Props) => {
           {t('shared.actions.cancel')}
         </Button>
 
-        <Button onClick={handleSave} variant="contained">
+        <AsyncButton onClick={handleSave} variant="contained">
           {t('shared.actions.save')}
-        </Button>
+        </AsyncButton>
       </DialogActions>
     </Dialog>
   )

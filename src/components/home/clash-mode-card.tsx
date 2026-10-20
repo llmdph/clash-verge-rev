@@ -3,7 +3,7 @@ import {
   LanguageRounded,
   MultipleStopRounded,
 } from '@mui/icons-material'
-import { Box, Paper, Stack, Typography } from '@mui/material'
+import { Box, CircularProgress, Paper, Stack, Typography } from '@mui/material'
 import { useLockFn } from 'ahooks'
 import { type ReactNode, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -176,10 +176,20 @@ export const ClashModeCard = () => {
           <Paper
             key={mode}
             elevation={mode === currentMode ? 2 : 0}
-            onClick={() => onChangeMode(mode)}
-            sx={buttonStyles(mode)}
+            onClick={() => {
+              if (optimisticMode) return
+              void onChangeMode(mode)
+            }}
+            sx={{
+              ...buttonStyles(mode),
+              pointerEvents: optimisticMode ? 'none' : 'auto',
+            }}
           >
-            {MODE_ICONS[mode]}
+            {optimisticMode === mode ? (
+              <CircularProgress size={16} color="inherit" />
+            ) : (
+              MODE_ICONS[mode]
+            )}
             <Typography
               variant="body2"
               sx={{

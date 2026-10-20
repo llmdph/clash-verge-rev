@@ -11,6 +11,7 @@ import delayManager from '@/services/delay'
 import { showNotice } from '@/services/notice-service'
 import { useTestAllCounter } from '@/store/app-store-context'
 
+import { beginWebsiteTest } from './test-activity'
 import { TestBox } from './test-box'
 
 interface Props {
@@ -28,6 +29,7 @@ export const TestItem = ({ itemData, onEdit, onDelete: removeTest }: Props) => {
   const iconCachePath = useIconCache({ icon: icon!, cacheKey: uid! })
 
   const onDelay = useCallback(async () => {
+    const finish = beginWebsiteTest()
     setDelay(-2)
     try {
       const result = await cmdTestDelay(url!)
@@ -36,6 +38,8 @@ export const TestItem = ({ itemData, onEdit, onDelete: removeTest }: Props) => {
       // A failed test must not leave the item stuck in the loading state.
       setDelay(-1)
       showNotice.error(err)
+    } finally {
+      finish()
     }
   }, [url])
 
