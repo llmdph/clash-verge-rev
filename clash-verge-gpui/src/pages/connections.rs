@@ -9,19 +9,9 @@ use crate::app::VergeApp;
 use crate::model::ConnectionRow;
 use crate::widgets::{bytes, card_bg, ink, line, muted, page_frame, speed};
 
-struct ConnCols {
-    download: bool,
-    upload: bool,
-    chain: bool,
-    rule: bool,
-    process: bool,
-    time: bool,
-    source: bool,
-    kind: bool,
-}
-
 impl VergeApp {
     pub(crate) fn connections_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_conn_columns();
         let table = self.marked("conn-table");
         let paused = self.marked("conn-paused");
         let closed_tab = self.mark_text("conn-tab") == "closed";
@@ -73,9 +63,10 @@ impl VergeApp {
                 Button::new("close-all")
                     .danger()
                     .small()
+                    .loading(self.busy("conn-all"))
                     .label(self.say("关闭全部", "Close All"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.send(crate::model::Cmd::CloseAllConnections);
+                        this.request("conn-all", crate::model::Cmd::CloseAllConnections);
                         if this.marked("conn-paused") {
                             this.set_mark("conn-hold", "");
                         }
@@ -97,9 +88,9 @@ impl VergeApp {
         if !table {
             toolbar = toolbar.child(self.order_button(cx));
         }
-        toolbar = toolbar.child(div().w(px(240.)).flex_grow(1.).min_w(px(180.)).child(Input::new(&self.conn_input).small()));
+        toolbar = toolbar.child(div().w(px(240.)).flex_grow(1.).min_w(px(180.)).child(Input::new(&self.conn_input).small())).child(self.search_tools("conn", cx));
         if table {
-            toolbar = toolbar.child(self.column_menu(cx));
+            toolbar = toolbar.child(self.column_button(cx));
         }
         if closed_tab && has_rows {
             toolbar = toolbar.child(
@@ -121,7 +112,11 @@ impl VergeApp {
         } else {
             self.connection_list(shown, closed_tab, cx).into_any_element()
         };
-        let mut body = v_flex().w_full().gap_2().child(toolbar).child(list);
+        let mut body = v_flex().w_full().gap_2().child(toolbar);
+        if table && self.marked("conn-cols") {
+            body = body.child(self.column_menu(cx));
+        }
+        body = body.child(list);
         if hidden > 0 {
             body = body.child(div().text_xs().text_color(muted(cx)).child(self.say("仅显示前 300 条", "Showing the first 300")));
         }
@@ -163,88 +158,203 @@ impl VergeApp {
         }))
     }
 
-    fn column_menu(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn ensure_conn_columns(&mut self) {
+        if self.marked("conn-cols-ready") { return; }
+        if let Some((order, hidden)) = crate::store::load_connection_columns() {
+            if !order.is_empty() { self.set_mark("conn-col-order", order); }
+            for id in hidden.split(',') {
+                if !id.is_empty() { self.set_mark(format!("conn-hide-{id}"), "1"); }
+            }
+        }
+        self.set_mark("conn-cols-ready", "1");
+    }
+
+    fn persist_conn_columns(&self) {
+        let hidden = Self::default_columns().into_iter().filter(|id| self.marked(&format!("conn-hide-{id}"))).collect::<Vec<_>>().join(",");
+        crate::store::save_connection_columns(&self.mark_text("conn-col-order"), &hidden);
+    }
+
+    fn default_columns() -> [&'static str; 12] {
+        ["host", "download", "upload", "dlSpeed", "ulSpeed", "chains", "rule", "process", "time", "source", "remoteDestination", "type"]
+    }
+
+    fn column_ids(&self) -> Vec<&'static str> {
+        let defaults = Self::default_columns();
+        let raw = self.mark_text("conn-col-order");
+        let mut ids = Vec::new();
+        for id in raw.split(',') {
+            if let Some(found) = defaults.iter().copied().find(|item| *item == id) {
+                if !ids.contains(&found) { ids.push(found); }
+            }
+        }
+        for id in defaults {
+            if !ids.contains(&id) { ids.push(id); }
+        }
+        ids
+    }
+
+    fn column_label(&mut self, id: &str) -> String {
+        match id {
+            "host" => self.say("主机", "Host").to_string(),
+            "download" => self.say("下载量", "Downloaded").to_string(),
+            "upload" => self.say("上传量", "Uploaded").to_string(),
+            "dlSpeed" => self.say("下载速度", "Download Speed").to_string(),
+            "ulSpeed" => self.say("上传速度", "Upload Speed").to_string(),
+            "chains" => self.say("链路", "Chains").to_string(),
+            "rule" => self.say("规则", "Rule").to_string(),
+            "process" => self.say("进程", "Process").to_string(),
+            "time" => self.say("连接时间", "Time").to_string(),
+            "source" => self.say("源地址", "Source").to_string(),
+            "remoteDestination" => self.say("目标地址", "Destination").to_string(),
+            _ => self.say("类型", "Type").to_string(),
+        }
+    }
+
+    fn column_spec(id: &str) -> (f32, bool, bool) {
+        match id {
+            "host" => (180., false, true),
+            "download" | "upload" | "dlSpeed" | "ulSpeed" => (88., true, false),
+            "chains" => (200., false, true),
+            "rule" => (180., false, false),
+            "process" => (150., false, false),
+            "time" => (150., true, false),
+            "source" | "remoteDestination" => (168., false, false),
+            _ => (120., false, false),
+        }
+    }
+
+    fn move_column(&mut self, id: &str, up: bool) {
+        let mut ids = self.column_ids();
+        let Some(index) = ids.iter().position(|item| *item == id) else { return };
+        let target = if up { index.saturating_sub(1) } else { (index + 1).min(ids.len().saturating_sub(1)) };
+        if target != index { ids.swap(index, target); }
+        self.set_mark("conn-col-order", ids.join(","));
+        self.persist_conn_columns();
+    }
+
+    fn column_button(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.marked("conn-cols");
         let mut button = Button::new("conn-cols").xsmall().label(self.say("列设置", "Columns"));
         button = if open { button.primary() } else { button.ghost() };
-        let button = button.on_click(cx.listener(|this, _, _, cx| {
+        button.on_click(cx.listener(|this, _, _, cx| {
             this.toggle_mark("conn-cols");
             cx.notify();
-        }));
-        if !open {
-            return button.into_any_element();
-        }
-        let download_label = self.say("下载量", "Downloaded").to_string();
-        let upload_label = self.say("上传量", "Uploaded").to_string();
-        let chain_label = self.say("链路", "Chains").to_string();
-        let rule_label = self.say("规则", "Rule").to_string();
-        let process_label = self.say("进程", "Process").to_string();
-        let time_label = self.say("连接时间", "Time").to_string();
-        let source_label = self.say("源地址", "Source").to_string();
-        let type_label = self.say("类型", "Type").to_string();
-        let download = self.column_toggle("conn-hide-download", download_label, cx);
-        let upload = self.column_toggle("conn-hide-upload", upload_label, cx);
-        let chain = self.column_toggle("conn-hide-chain", chain_label, cx);
-        let rule = self.column_toggle("conn-hide-rule", rule_label, cx);
-        let process = self.column_toggle("conn-hide-process", process_label, cx);
-        let time = self.column_toggle("conn-hide-time", time_label, cx);
-        let source = self.column_toggle("conn-hide-source", source_label, cx);
-        let kind = self.column_toggle("conn-hide-type", type_label, cx);
-        let reset = self.say("重置为默认值", "Reset to Default").to_string();
-        h_flex()
-            .gap_1()
-            .items_center()
-            .flex_wrap()
-            .child(button)
-            .child(download)
-            .child(upload)
-            .child(chain)
-            .child(rule)
-            .child(process)
-            .child(time)
-            .child(source)
-            .child(kind)
-            .child(Button::new("conn-cols-reset").xsmall().ghost().label(reset).on_click(cx.listener(|this, _, _, cx| {
-                for key in [
-                    "conn-hide-download",
-                    "conn-hide-upload",
-                    "conn-hide-chain",
-                    "conn-hide-rule",
-                    "conn-hide-process",
-                    "conn-hide-time",
-                    "conn-hide-source",
-                    "conn-hide-type",
-                ] {
-                    this.set_mark(key, "0");
-                }
-                this.set_mark("conn-sort", "");
-                cx.notify();
-            })))
+        }))
+    }
+
+    fn column_menu(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let ids = self.column_ids();
+        v_flex()
+            .w_full()
+            .p(px(12.))
+            .rounded(px(10.))
+            .bg(card_bg(cx))
+            .border_1()
+            .border_color(line(cx))
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_semibold().text_sm().child(self.say("列设置", "Column Settings")))
+                    .child(
+                        Button::new("conn-cols-close")
+                            .xsmall()
+                            .ghost()
+                            .label(self.say("完成", "Done"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_mark("conn-cols", "0");
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted(cx))
+                    .child(self.say("切换列的显示状态，或使用箭头调整前后顺序：", "Toggle visibility or use arrows to reorder columns:")),
+            )
+            .child(
+                v_flex().gap_1().children(ids.into_iter().map(|id| {
+                    let label = self.column_label(id);
+                    let hidden = self.marked(&format!("conn-hide-{id}"));
+                    let key = id.to_string();
+                    let up_id = id.to_string();
+                    let down_id = id.to_string();
+                    let status_text = if hidden { self.say("隐藏", "Hidden") } else { self.say("显示", "Visible") };
+                    let mut toggle = Button::new(SharedString::from(format!("toggle-col-{id}"))).xsmall().label(status_text);
+                    toggle = if hidden { toggle.ghost() } else { toggle.primary() };
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(card_bg(cx))
+                        .border_1()
+                        .border_color(line(cx))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new(SharedString::from(format!("col-up-{id}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("↑")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.move_column(&up_id, true);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("col-down-{id}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("↓")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.move_column(&down_id, false);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(div().text_xs().font_semibold().child(label)),
+                        )
+                        .child(toggle.on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_mark(&format!("conn-hide-{key}"));
+                            this.persist_conn_columns();
+                            cx.notify();
+                        })))
+                })),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("conn-cols-reset")
+                            .xsmall()
+                            .ghost()
+                            .label(self.say("重置为默认值", "Reset to Default"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.marks.retain(|key, _| !key.starts_with("conn-hide-"));
+                                this.marks.remove("conn-col-order");
+                                this.set_mark("conn-sort", "");
+                                crate::store::save_connection_columns("", "");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("conn-cols-done")
+                            .xsmall()
+                            .primary()
+                            .label(self.say("保存并关闭", "Save and Close"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_mark("conn-cols", "0");
+                                cx.notify();
+                            })),
+                    ),
+            )
             .into_any_element()
-    }
-
-    fn column_toggle(&mut self, key: &str, label: String, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let hidden = self.marked(key);
-        let key = key.to_string();
-        let mut button = Button::new(SharedString::from(format!("toggle-{key}"))).xsmall().label(label);
-        button = if hidden { button.ghost() } else { button.primary() };
-        button.on_click(cx.listener(move |this, _, _, cx| {
-            this.toggle_mark(&key);
-            cx.notify();
-        })).into_any_element()
-    }
-
-    fn conn_cols(&self) -> ConnCols {
-        ConnCols {
-            download: !self.marked("conn-hide-download"),
-            upload: !self.marked("conn-hide-upload"),
-            chain: !self.marked("conn-hide-chain"),
-            rule: !self.marked("conn-hide-rule"),
-            process: !self.marked("conn-hide-process"),
-            time: !self.marked("conn-hide-time"),
-            source: !self.marked("conn-hide-source"),
-            kind: !self.marked("conn-hide-type"),
-        }
     }
 
     fn connection_source(&self, closed_tab: bool) -> Vec<ConnectionRow> {
@@ -274,15 +384,16 @@ impl VergeApp {
     }
 
     fn connection_rows(&self, closed_tab: bool, table: bool) -> Vec<ConnectionRow> {
-        let query = self.conn_query.to_lowercase();
+        let search = self.text_search("conn", &self.conn_query);
         let mut rows = self.connection_source(closed_tab);
-        if !query.is_empty() {
+        if !search.idle() {
             rows.retain(|row| {
-                row.host.to_lowercase().contains(&query)
-                    || row.destination.to_lowercase().contains(&query)
-                    || row.process.to_lowercase().contains(&query)
-                    || row.source.to_lowercase().contains(&query)
-                    || row.rule.to_lowercase().contains(&query)
+                search.hit(&row.host)
+                    || search.hit(&row.destination)
+                    || search.hit(&row.process)
+                    || search.hit(&row.source)
+                    || search.hit(&row.rule)
+                    || search.hit(&row.chains)
             });
         }
         if table {
@@ -317,6 +428,9 @@ impl VergeApp {
                 "rule" => left.rule.cmp(&right.rule),
                 "chains" => display_chains(&left.chains).cmp(&display_chains(&right.chains)),
                 "type" => type_label(left).cmp(&type_label(right)),
+                "dlSpeed" => left.download_speed.cmp(&right.download_speed),
+                "ulSpeed" => left.upload_speed.cmp(&right.upload_speed),
+                "remoteDestination" => left.destination.cmp(&right.destination),
                 _ => left.host.cmp(&right.host),
             };
             if desc { order.reverse() } else { order }
@@ -324,11 +438,10 @@ impl VergeApp {
     }
 
     fn connection_table(&mut self, rows: Vec<ConnectionRow>, cx: &mut Context<Self>) -> impl IntoElement {
-        let cols = self.conn_cols();
-        let head = self.connection_head(&cols, cx);
+        let head = self.connection_head(cx);
         let mut lines = Vec::with_capacity(rows.len());
         for row in rows {
-            lines.push(self.connection_line(row, &cols, cx));
+            lines.push(self.connection_line(row, cx));
         }
         v_flex().w_full().gap_1().child(head).children(lines)
     }
@@ -341,45 +454,14 @@ impl VergeApp {
         v_flex().gap_2().children(lines)
     }
 
-    fn connection_head(&mut self, cols: &ConnCols, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let host_label = self.say("主机", "Host").to_string();
-        let download_label = self.say("下载量", "Downloaded").to_string();
-        let upload_label = self.say("上传量", "Uploaded").to_string();
-        let chain_label = self.say("链路", "Chains").to_string();
-        let rule_label = self.say("规则", "Rule").to_string();
-        let process_label = self.say("进程", "Process").to_string();
-        let time_label = self.say("连接时间", "Time").to_string();
-        let source_label = self.say("源地址", "Source").to_string();
-        let type_name = self.say("类型", "Type").to_string();
-        let mut head = h_flex()
-            .px(px(8.))
-            .gap_3()
-            .items_center()
-            .text_color(muted(cx))
-            .child(self.sortable_head("host", &host_label, 180., false, true, cx));
-        if cols.download {
-            head = head.child(self.sortable_head("download", &download_label, 88., true, false, cx));
-        }
-        if cols.upload {
-            head = head.child(self.sortable_head("upload", &upload_label, 88., true, false, cx));
-        }
-        if cols.chain {
-            head = head.child(self.sortable_head("chains", &chain_label, 200., false, true, cx));
-        }
-        if cols.rule {
-            head = head.child(self.sortable_head("rule", &rule_label, 180., false, false, cx));
-        }
-        if cols.process {
-            head = head.child(self.sortable_head("process", &process_label, 150., false, false, cx));
-        }
-        if cols.time {
-            head = head.child(self.sortable_head("time", &time_label, 150., true, false, cx));
-        }
-        if cols.source {
-            head = head.child(self.sortable_head("source", &source_label, 168., false, false, cx));
-        }
-        if cols.kind {
-            head = head.child(self.sortable_head("type", &type_name, 120., false, false, cx));
+    fn connection_head(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let ids = self.column_ids();
+        let mut head = h_flex().px(px(8.)).gap_3().items_center().text_color(muted(cx));
+        for id in ids {
+            if self.marked(&format!("conn-hide-{id}")) { continue; }
+            let label = self.column_label(id);
+            let (width, right, grow) = Self::column_spec(id);
+            head = head.child(self.sortable_head(id, &label, width, right, grow, cx));
         }
         head.into_any_element()
     }
@@ -419,55 +501,33 @@ impl VergeApp {
         }
     }
 
-    fn connection_line(&mut self, row: ConnectionRow, cols: &ConnCols, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn connection_line(&mut self, row: ConnectionRow, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let id = row.id.clone();
-        let host = dash(&row.host);
-        let process = dash(&row.process);
-        let chains = dash(&display_chains(&row.chains));
-        let rule = dash(&row.rule);
-        let source = dash(&row.source);
-        let time = relative_time(&row.start, self.en());
-        let kind = dash(&type_label(&row));
-        let download = bytes(row.download);
-        let upload = bytes(row.upload);
         let mut line = h_flex()
-            .px(px(8.))
-            .py(px(8.))
-            .gap_3()
-            .rounded(px(8.))
-            .bg(card_bg(cx))
-            .border_1()
-            .border_color(line(cx))
-            .items_center()
-            .cursor_pointer()
+            .px(px(8.)).py(px(8.)).gap_3().rounded(px(8.)).bg(card_bg(cx)).border_1().border_color(line(cx)).items_center().cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                 this.set_mark("conn-detail", id.clone());
                 cx.notify();
-            }))
-            .child(conn_cell(cx, host, 180., false, true, true));
-        if cols.download {
-            line = line.child(conn_cell(cx, download, 88., true, false, true));
-        }
-        if cols.upload {
-            line = line.child(conn_cell(cx, upload, 88., true, false, true));
-        }
-        if cols.chain {
-            line = line.child(conn_cell(cx, chains, 200., false, true, false));
-        }
-        if cols.rule {
-            line = line.child(conn_cell(cx, rule, 180., false, false, false));
-        }
-        if cols.process {
-            line = line.child(conn_cell(cx, process, 150., false, false, false));
-        }
-        if cols.time {
-            line = line.child(conn_cell(cx, time, 150., true, false, false));
-        }
-        if cols.source {
-            line = line.child(conn_cell(cx, source, 168., false, false, false));
-        }
-        if cols.kind {
-            line = line.child(conn_cell(cx, kind, 120., false, false, false));
+            }));
+        for column in self.column_ids() {
+            if self.marked(&format!("conn-hide-{column}")) { continue; }
+            let (width, right, grow) = Self::column_spec(column);
+            let value = match column {
+                "host" => dash(&row.host),
+                "download" => bytes(row.download),
+                "upload" => bytes(row.upload),
+                "dlSpeed" => speed(row.download_speed),
+                "ulSpeed" => speed(row.upload_speed),
+                "chains" => dash(&display_chains(&row.chains)),
+                "rule" => dash(&row.rule),
+                "process" => dash(&row.process),
+                "time" => relative_time(&row.start, self.en()),
+                "source" => dash(&row.source),
+                "remoteDestination" => dash(&row.destination),
+                _ => dash(&type_label(&row)),
+            };
+            let strong = matches!(column, "host" | "download" | "upload" | "dlSpeed" | "ulSpeed");
+            line = line.child(conn_cell(cx, value, width, right, grow, strong));
         }
         line.into_any_element()
     }
@@ -529,13 +589,14 @@ impl VergeApp {
                 Button::new(SharedString::from(format!("close-{close_id}")))
                     .xsmall()
                     .ghost()
+                    .loading(self.busy(&format!("conn:{close_id}")))
                     .label(close_label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.mark_text("conn-detail") == close_id {
                             this.set_mark("conn-detail", "");
                         }
                         this.forget_held(&close_id);
-                        this.send(crate::model::Cmd::CloseConnection(close_id.clone()));
+                        this.request(format!("conn:{close_id}"), crate::model::Cmd::CloseConnection(close_id.clone()));
                         cx.notify();
                     })),
             );
@@ -575,9 +636,9 @@ impl VergeApp {
             .child(detail_kv(cx, self.say("网络", "Network"), row.network))
             .child(detail_kv(cx, self.say("类型", "Type"), row.kind))
             .when(!closed_tab, |this| {
-                this.child(Button::new(SharedString::from(format!("detail-close-{id}"))).small().danger().label(self.say("关闭连接", "Close Connection")).on_click(cx.listener(move |this, _, _, cx| {
+                this.child(Button::new(SharedString::from(format!("detail-close-{id}"))).small().danger().loading(self.busy(&format!("conn:{id}"))).label(self.say("关闭连接", "Close Connection")).on_click(cx.listener(move |this, _, _, cx| {
                     this.forget_held(&id);
-                    this.send(crate::model::Cmd::CloseConnection(id.clone()));
+                    this.request(format!("conn:{id}"), crate::model::Cmd::CloseConnection(id.clone()));
                     this.set_mark("conn-detail", "");
                     cx.notify();
                 })))

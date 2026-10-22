@@ -1,10 +1,15 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod elevate;
+mod enhance;
+mod hotkey;
+mod webdav;
 mod bridge;
 mod model;
 mod pages;
 mod store;
+mod tray;
 mod style;
 mod widgets;
 
@@ -56,11 +61,23 @@ impl gpui_kit::AssetSource for BrandAssets {
         match path {
             "brand/cat-dark.svg" => Ok(Some(std::borrow::Cow::Borrowed(include_bytes!("../../src/assets/image/icon_dark.svg")))),
             "brand/cat-light.svg" => Ok(Some(std::borrow::Cow::Borrowed(include_bytes!("../../src/assets/image/icon_light.svg")))),
+            other if let Some(name) = other.strip_prefix("icon-cache/") => load_cached_icon(name),
             other => <gpui_kit::assets::AllAssets as gpui_kit::AssetSource>::load(&gpui_kit::assets::AllAssets, other),
         }
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
         <gpui_kit::assets::AllAssets as gpui_kit::AssetSource>::list(&gpui_kit::assets::AllAssets, path)
+    }
+}
+
+fn load_cached_icon(name: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+    if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Ok(None);
+    }
+    let path = store::app_home().join("icons").join("cache").join(name);
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(std::borrow::Cow::Owned(bytes))),
+        Err(_) => Ok(None),
     }
 }

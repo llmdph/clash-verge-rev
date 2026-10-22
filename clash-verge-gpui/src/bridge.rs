@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow};
 use futures_util::StreamExt as _;
@@ -32,6 +35,12 @@ impl Clone for LiveTarget {
     }
 }
 
+#[derive(Default)]
+struct FetchNote {
+    home: Option<String>,
+    interval: Option<u64>,
+}
+
 struct Effect {
     notice: Option<String>,
     delays: HashMap<String, i64>,
@@ -40,11 +49,17 @@ struct Effect {
     unlocks: Option<Vec<UnlockRow>>,
     unlock_item: Option<UnlockRow>,
     viewer: Option<(String, String, Option<String>)>,
+    webdav: Option<Vec<String>>,
+    window: Option<String>,
+    ifaces: Option<Vec<NetIface>>,
+    update: Option<String>,
+    update_asset: Option<String>,
+    dns_prompt: Option<String>,
 }
 
 impl Effect {
     fn none() -> Self {
-        Self { notice: None, delays: HashMap::new(), site: None, ip: None, unlocks: None, unlock_item: None, viewer: None }
+        Self { notice: None, delays: HashMap::new(), site: None, ip: None, unlocks: None, unlock_item: None, viewer: None, webdav: None, window: None, ifaces: None, update: None, update_asset: None, dns_prompt: None }
     }
 
     fn notice(text: impl Into<String>) -> Self {
@@ -65,41 +80,98 @@ struct Backend {
     core_attempt: Option<Instant>,
     core_note: String,
     update_checked: bool,
+    logs_cleaned: bool,
     pipe: String,
+    hotkeys: tokio::sync::watch::Sender<Vec<String>>,
+    tray: tokio::sync::watch::Sender<crate::tray::TraySnap>,
+    hotkey_stamp: String,
+    profile_attempts: HashMap<String, i64>,
+    profile_tick: Instant,
+    backup_tick: Instant,
+    guard_tick: Instant,
+    bootstrapped: bool,
+    prefer_sidecar: bool,
+    update_asset: String,
+    update_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    service_session: Option<crate::elevate::ServiceSession>,
+    live_cache: Option<LiveDump>,
 }
 
-pub fn spawn() -> (std::sync::mpsc::Sender<Cmd>, std::sync::mpsc::Receiver<Event>) {
+
+fn quick_refresh(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::SetMode(_)
+            | Cmd::SetSystemProxy(_)
+            | Cmd::SetTun(_)
+            | Cmd::SetAllowLan(_)
+            | Cmd::SetIpv6(_)
+            | Cmd::SetLogLevel(_)
+            | Cmd::SetMixedPort(_)
+            | Cmd::SetTheme(_)
+            | Cmd::SetLanguage(_)
+            | Cmd::SetCollapse(_)
+            | Cmd::SetAutoLaunch(_)
+            | Cmd::SetSilentStart(_)
+            | Cmd::SetTrafficGraph(_)
+            | Cmd::SetAutoCheckUpdate(_)
+            | Cmd::SetHomeCard { .. }
+            | Cmd::SetLatencyUrl(_)
+            | Cmd::SetBypass(_)
+            | Cmd::PatchVergeBool { .. }
+            | Cmd::PatchVergeText { .. }
+            | Cmd::PatchVergeNumber { .. }
+            | Cmd::PatchVergeLines { .. }
+            | Cmd::PatchClashBool { .. }
+            | Cmd::PatchClashText { .. }
+            | Cmd::SetSocks { .. }
+            | Cmd::SetHttp { .. }
+            | Cmd::SetRedir { .. }
+            | Cmd::SetTproxy { .. }
+            | Cmd::SaveTun(_)
+            | Cmd::RunHotkey(_)
+    )
+}
+
+pub fn spawn() -> (std::sync::mpsc::Sender<Work>, std::sync::mpsc::Receiver<Event>) {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let hotkeys = crate::hotkey::start(cmd_tx.clone());
+    let tray = crate::tray::start(cmd_tx.clone());
     std::thread::Builder::new().name("verge-backend".into()).spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
-        runtime.block_on(run(cmd_rx, event_tx));
+        runtime.block_on(run(cmd_rx, event_tx, hotkeys, tray));
     }).expect("backend thread");
     (cmd_tx, event_rx)
 }
 
-async fn run(cmd_rx: std::sync::mpsc::Receiver<Cmd>, event_tx: std::sync::mpsc::Sender<Event>) {
+async fn run(cmd_rx: std::sync::mpsc::Receiver<Work>, event_tx: std::sync::mpsc::Sender<Event>, hotkeys: tokio::sync::watch::Sender<Vec<String>>, tray: tokio::sync::watch::Sender<crate::tray::TraySnap>) {
     let (watch_tx, watch_rx) = tokio::sync::watch::channel(LiveTarget::default());
     tokio::spawn(stream_traffic(watch_rx.clone(), event_tx.clone()));
     tokio::spawn(stream_memory(watch_rx.clone(), event_tx.clone()));
     tokio::spawn(stream_logs(watch_rx, event_tx.clone()));
-    let mut backend = Backend::new();
+    let mut backend = Backend::new(hotkeys, tray);
     let mut last = Instant::now() - Duration::from_secs(30);
     loop {
         match cmd_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(cmd) => {
-                backend.handle(cmd, &event_tx, &watch_tx).await;
+            Ok(work) => {
+                backend.handle(work, &event_tx, &watch_tx).await;
                 last = Instant::now();
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if last.elapsed() >= Duration::from_secs(2) {
-                    backend.refresh(&event_tx, &watch_tx).await;
+                    if let Ok(work) = cmd_rx.try_recv() {
+                        backend.handle(work, &event_tx, &watch_tx).await;
+                    } else {
+                        backend.refresh(&event_tx, &watch_tx).await;
+                    }
                     last = Instant::now();
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    backend.stop_owned_core().await;
     if let Some(mut child) = backend.core.take() {
         let _ = child.kill();
         let _ = child.wait();
@@ -107,9 +179,9 @@ async fn run(cmd_rx: std::sync::mpsc::Receiver<Cmd>, event_tx: std::sync::mpsc::
 }
 
 impl Backend {
-    fn new() -> Self {
+    fn new(hotkeys: tokio::sync::watch::Sender<Vec<String>>, tray: tokio::sync::watch::Sender<crate::tray::TraySnap>) -> Self {
         let direct = Client::builder().no_proxy().timeout(Duration::from_secs(12)).build().expect("http client");
-        Self { direct, store: Store::new(), controller: "127.0.0.1:9097".into(), secret: String::new(), seeded: false, core: None, core_since: None, core_attempt: None, core_note: String::new(), update_checked: false, pipe: String::new() }
+        Self { direct, store: Store::new(), controller: "127.0.0.1:9097".into(), secret: String::new(), seeded: false, core: None, core_since: None, core_attempt: None, core_note: String::new(), update_checked: false, logs_cleaned: false, pipe: String::new(), hotkeys, tray, hotkey_stamp: String::new(), profile_attempts: HashMap::new(), profile_tick: Instant::now(), backup_tick: Instant::now(), guard_tick: Instant::now(), bootstrapped: false, prefer_sidecar: false, update_asset: String::new(), update_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), service_session: None, live_cache: None }
     }
 
     fn sync_disk(&mut self) -> crate::store::DiskState {
@@ -131,7 +203,14 @@ impl Backend {
         headers
     }
 
-    async fn handle(&mut self, cmd: Cmd, tx: &std::sync::mpsc::Sender<Event>, watch: &tokio::sync::watch::Sender<LiveTarget>) {
+    async fn handle(&mut self, work: Work, tx: &std::sync::mpsc::Sender<Event>, watch: &tokio::sync::watch::Sender<LiveTarget>) {
+        let Work { job, cmd } = work;
+        if matches!(cmd, Cmd::DownloadUpdate) {
+            self.spawn_update_download(tx);
+            self.refresh(tx, watch).await;
+            let _ = tx.send(Event::Settled { job });
+            return;
+        }
         if matches!(cmd, Cmd::UnlockAll) {
             match self.stream_unlocks(tx).await {
                 Ok(rows) => {
@@ -144,19 +223,57 @@ impl Backend {
                 }
             }
             self.refresh(tx, watch).await;
+            let _ = tx.send(Event::Settled { job });
             return;
         }
         match self.dispatch(cmd).await {
             Ok(effect) => emit_effect(tx, effect),
             Err(error) => { let _ = tx.send(Event::Notice { ok: false, text: friendly(&error) }); }
         }
-        self.refresh(tx, watch).await;
+        self.refresh_with(tx, watch, !quick_refresh(&cmd)).await;
+        let _ = tx.send(Event::Settled { job });
     }
 
     async fn refresh(&mut self, tx: &std::sync::mpsc::Sender<Event>, watch: &tokio::sync::watch::Sender<LiveTarget>) {
+        self.refresh_with(tx, watch, true).await;
+    }
+
+    async fn refresh_with(&mut self, tx: &std::sync::mpsc::Sender<Event>, watch: &tokio::sync::watch::Sender<LiveTarget>, full: bool) {
+        let _ = self.store.ensure_globals();
         let mut disk = self.sync_disk();
-        if let Some(enabled) = system_proxy_enabled() {
-            disk.verge.system_proxy = enabled;
+        if !self.logs_cleaned {
+            self.store.clean_logs(disk.verge.auto_log_clean);
+            self.logs_cleaned = true;
+        }
+        let lines = if disk.verge.enable_global_hotkey { disk.verge.hotkeys.clone() } else { Vec::new() };
+        let stamp = lines.join("\n");
+        if stamp != self.hotkey_stamp {
+            self.hotkey_stamp = stamp;
+            let _ = self.hotkeys.send(lines);
+        }
+        if !self.bootstrapped {
+            self.bootstrapped = true;
+            let _ = ensure_pac_server();
+            launch_script(&disk.verge.startup_script);
+            if disk.verge.silent_start {
+                crate::tray::enter_lightweight();
+                let _ = tx.send(Event::Window("lite".into()));
+            }
+            if disk.verge.system_proxy {
+                if let Err(error) = apply_os_proxy(&disk.verge) {
+                    let _ = tx.send(Event::Notice { ok: false, text: friendly(&error) });
+                }
+            } else {
+                let _ = apply_os_proxy(&disk.verge);
+            }
+        }
+        self.roll_guard(&disk.verge);
+        if full {
+            self.roll_backup(&disk.verge);
+            if let Some((ok, text)) = self.roll_profile().await {
+                let _ = tx.send(Event::Notice { ok, text });
+                disk = self.sync_disk();
+            }
         }
         let (service_installed, service_running) = service_state();
         let mut snap = Snapshot {
@@ -164,23 +281,46 @@ impl Backend {
             profiles: disk.profiles,
             chain: disk.chain,
             backups: disk.backups,
+            script_logs: self.store.script_logs(),
             service_installed,
             service_running,
             core_message: "代理服务未运行".into(),
+            prefer_sidecar: self.prefer_sidecar,
+            update_asset: self.update_asset.clone(),
+            last_check: self.store.last_check_text(),
             ..Snapshot::default()
         };
-        self.pipe.clear();
-        // The installed app exposes the live core on a named pipe. Prefer that
-        // over spawning another process, which would fight over the same port.
-        if let Some(pipe) = discover_pipe(&self.secret).await {
-            self.pipe = pipe;
+        let (os_on, os_server, os_pac) = os_proxy_view();
+        snap.os_proxy_on = os_on;
+        snap.os_proxy_server = os_server;
+        snap.os_proxy_pac = os_pac;
+        let mut applied = false;
+        if !full && !self.pipe.is_empty() {
+            if let Some(live) = self.read_status_cache().await {
+                apply_live(&mut snap, live, service_running && self.core.is_none());
+                applied = true;
+            }
+        }
+        if !applied {
+        if self.pipe.is_empty() {
+            // The installed app exposes the live core on a named pipe. Prefer that
+            // over spawning another process, which would fight over the same port.
+            if let Some(pipe) = discover_pipe(&self.secret).await {
+                self.pipe = pipe;
+            }
         }
         match self.pull_live(&disk.verge).await {
-            Ok(live) => apply_live(&mut snap, live, service_running),
+            Ok(live) => {
+                    self.live_cache = Some(live.clone());
+                    apply_live(&mut snap, live, service_running && self.core.is_none());
+                }
             Err(error) if core_unreachable(&error) => {
                 self.pipe.clear();
                 match self.pull_live(&disk.verge).await {
-                    Ok(live) => apply_live(&mut snap, live, service_running),
+                    Ok(live) => {
+                    self.live_cache = Some(live.clone());
+                    apply_live(&mut snap, live, service_running && self.core.is_none());
+                }
                     Err(error) if core_unreachable(&error) => {
                         self.boot_core(&mut snap, &disk.verge, service_running).await;
                     }
@@ -195,13 +335,15 @@ impl Backend {
                 snap.core_message = friendly(&error);
             }
         }
+        }
         if snap.verge.auto_check_update && !self.update_checked {
             self.update_checked = true;
+            self.store.touch_last_check();
             let tx = tx.clone();
             let client = self.direct.clone();
             tokio::spawn(async move {
-                if let Some(url) = newer_release(&client).await {
-                    let _ = tx.send(Event::UpdateAvailable { url });
+                if let Ok(Some(found)) = newer_release(&client).await {
+                    let _ = tx.send(Event::UpdateAvailable { url: found.page, asset: found.asset });
                 }
             });
         }
@@ -231,9 +373,85 @@ impl Backend {
                 socks: snap.verge.socks_port.to_string(),
                 http: snap.verge.http_port.to_string(),
                 host: snap.verge.proxy_host.clone(),
+                redir: snap.verge.redir_port.to_string(),
+                tproxy: snap.verge.tproxy_port.to_string(),
+                controller: snap.verge.controller.clone(),
+                secret: snap.verge.secret.clone(),
             }));
         }
+        queue_group_icons(&self.direct, &snap.groups);
+        let test_icons = snap.verge.test_list.iter().map(|item| item.icon.clone()).collect::<Vec<_>>();
+        queue_icon_list(&self.direct, &test_icons);
+        let _ = self.tray.send(crate::tray::from_snapshot(&snap));
         let _ = tx.send(Event::Snapshot(snap));
+    }
+
+    fn roll_guard(&mut self, verge: &VergeView) {
+        if !(verge.enable_proxy_guard && verge.system_proxy) {
+            self.guard_tick = Instant::now();
+            return;
+        }
+        let wait = verge.proxy_guard_duration.clamp(10, 3600);
+        if self.guard_tick.elapsed() < Duration::from_secs(wait) {
+            return;
+        }
+        self.guard_tick = Instant::now();
+        let _ = apply_os_proxy(verge);
+    }
+
+    fn roll_backup(&mut self, verge: &VergeView) {
+        if !verge.auto_backup {
+            return;
+        }
+        let hours = verge.auto_backup_hours.clamp(1, 168);
+        if self.backup_tick.elapsed() < Duration::from_secs(hours.saturating_mul(3600)) {
+            return;
+        }
+        self.backup_tick = Instant::now();
+        let _ = self.store.create_auto_backup("scheduled");
+    }
+
+    async fn roll_profile(&mut self) -> Option<(bool, String)> {
+        if self.profile_tick.elapsed() < Duration::from_secs(15) {
+            return None;
+        }
+        self.profile_tick = Instant::now();
+        let now = unix_now();
+        let due = self.store.load().profiles.into_iter().find(|card| {
+            profile_due(card, now, self.profile_attempts.get(&card.uid).copied())
+        });
+        let Some(card) = due else { return None };
+        self.profile_attempts.insert(card.uid.clone(), now);
+        match self.update_profile(&card.uid, "saved", false).await {
+            Ok(_) => Some((true, format!("已自动更新 {}", card.name))),
+            Err(error) => Some((false, friendly(&error))),
+        }
+    }
+
+
+    async fn read_status_cache(&mut self) -> Option<LiveDump> {
+        let mut live = self.live_cache.clone()?;
+        let configs = self.get_json("/configs").await.ok()?;
+        if let Some(mode) = configs["mode"].as_str() {
+            live.mode = mode.to_string();
+        }
+        if let Some(port) = configs["mixed-port"].as_u64() {
+            live.mixed_port = port as u16;
+        }
+        if let Some(on) = configs["allow-lan"].as_bool() {
+            live.allow_lan = on;
+        }
+        if let Some(on) = configs["ipv6"].as_bool() {
+            live.ipv6 = on;
+        }
+        if let Some(level) = configs["log-level"].as_str() {
+            live.log_level = level.to_string();
+        }
+        if let Some(on) = configs["tun"]["enable"].as_bool() {
+            live.tun = on;
+        }
+        self.live_cache = Some(live.clone());
+        Some(live)
     }
 
     async fn pull_live(&self, verge: &VergeView) -> Result<LiveDump> {
@@ -284,6 +502,15 @@ impl Backend {
         Ok(())
     }
 
+    async fn core_has_node(&self, names: &[String]) -> bool {
+        if names.is_empty() {
+            return true;
+        }
+        let Ok(body) = self.get_json("/proxies").await else { return false };
+        let Some(map) = body.get("proxies").and_then(|value| value.as_object()) else { return false };
+        names.iter().any(|name| map.contains_key(name))
+    }
+
     async fn reload_path(&self, path: &Path) -> Result<()> {
         let (status, _) = self
             .call("PUT", "/configs?force=true", Some(json!({"path": path.to_string_lossy()})))
@@ -303,7 +530,46 @@ impl Backend {
             .build()
             .context("创建代理客户端失败")
     }
-    async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
+    async fn apply_tun(&mut self, on: bool) -> Result<Effect> {
+        let mut verge = self.store.load().verge;
+        verge.tun = on;
+        if !self.core_up().await {
+            self.revive(&verge).await?;
+        }
+        self.patch_live(json!({"tun": {"enable": on}})).await?;
+        if let Ok(configs) = self.get_json("/configs").await {
+            let enabled = configs["tun"]["enable"].as_bool().unwrap_or(false);
+            if enabled != on {
+                anyhow::bail!(if on { "虚拟网卡没有打开，当前内核没有权限创建网卡" } else { "虚拟网卡没有关闭" });
+            }
+        }
+        self.store.patch_verge("enable_tun_mode", serde_yaml_ng::Value::Bool(on))?;
+        self.store.set_tun(on)?;
+        Ok(Effect::notice(if on { "虚拟网卡模式已开启" } else { "虚拟网卡模式已关闭" }))
+    }
+
+    async fn core_up(&self) -> bool {
+        self.get_json("/version").await.is_ok()
+    }
+
+    async fn tun_is_up(&self) -> bool {
+        for _ in 0..6 {
+            let Ok(configs) = self.get_json("/configs").await else {
+                return false;
+            };
+            if configs["tun"]["enable"].as_bool() != Some(true) {
+                return false;
+            }
+            let device = configs["tun"]["device"].as_str().unwrap_or("").trim().to_string();
+            if tun_adapter_present(&device) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        false
+    }
+
+async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
         self.sync_disk();
         match cmd {
             Cmd::Refresh => Ok(Effect::none()),
@@ -314,19 +580,36 @@ impl Backend {
                 Ok(Effect::notice("代理模式已切换"))
             }
             Cmd::SelectProxy { group, name } => {
+                let previous = self.group_now(&group).await;
                 let (status, _) = self.call("PUT", &format!("/proxies/{}", encode(&group)), Some(json!({"name": name}))).await.context("切换节点失败")?;
                 if !(200..300).contains(&status) { anyhow::bail!("切换节点失败"); }
+                if self.store.load().verge.auto_close_connection && !previous.is_empty() && previous != name {
+                    self.close_matching(&previous).await;
+                }
+                let _ = self.store.record_selected(&group, &name);
                 Ok(Effect::notice("节点已切换"))
             }
-            Cmd::DelayOne { name } => {
-                let ms = self.delay_of(&name).await;
+            Cmd::UnfixProxy { group } => {
+                let previous = self.group_now(&group).await;
+                let (status, _) = self.call("DELETE", &format!("/proxies/{}", encode(&group)), None).await.context("取消固定失败")?;
+                if !(200..300).contains(&status) { anyhow::bail!("取消固定失败"); }
+                if self.store.load().verge.auto_close_connection && !previous.is_empty() {
+                    self.close_matching(&previous).await;
+                }
+                let _ = self.store.forget_selected(&group);
+                Ok(Effect::notice("已取消固定"))
+            }
+            Cmd::DelayOne { name, url } => {
+                let url = self.latency_target(&url);
+                let ms = self.delay_of_url(&name, &url).await;
                 let mut effect = Effect::none();
                 effect.delays.insert(name, ms);
                 Ok(effect)
             }
-            Cmd::DelayGroup { group } => {
+            Cmd::DelayGroup { group, url } => {
                 let names = self.group_nodes(&group).await?;
                 let verge = self.store.load().verge;
+                let url = if url.trim().is_empty() { self.store.group_latency_url(&group) } else { url };
                 let client = self.direct.clone();
                 let pipe = self.pipe.clone();
                 let controller = self.controller.clone();
@@ -337,7 +620,7 @@ impl Backend {
                     let pipe = pipe.clone();
                     let controller = controller.clone();
                     let secret = secret.clone();
-                    let url = verge.latency_url.clone();
+                    let url = url.clone();
                     let timeout = verge.latency_timeout;
                     async move { (name.clone(), delay_request(&client, &pipe, &controller, &secret, &name, &url, timeout).await) }
                 })).buffer_unordered(8);
@@ -353,17 +636,15 @@ impl Backend {
                 Ok(Effect::notice("连接已关闭"))
             }
             Cmd::SetSystemProxy(on) => {
-                let verge = self.store.load().verge;
-                set_system_proxy(on, verge.mixed_port, &verge.bypass)?;
+                if on {
+                    let verge = self.store.load().verge;
+                    self.revive(&verge).await?;
+                }
                 self.store.patch_verge("enable_system_proxy", serde_yaml_ng::Value::Bool(on))?;
+                apply_os_proxy(&self.store.load().verge)?;
                 Ok(Effect::notice(if on { "系统代理已开启" } else { "系统代理已关闭" }))
             }
-            Cmd::SetTun(on) => {
-                self.patch_live(json!({"tun": {"enable": on}})).await?;
-                self.store.patch_verge("enable_tun_mode", serde_yaml_ng::Value::Bool(on))?;
-                self.store.set_tun(on)?;
-                Ok(Effect::notice(if on { "虚拟网卡模式已开启" } else { "虚拟网卡模式已关闭" }))
-            }
+            Cmd::SetTun(on) => self.apply_tun(on).await,
             Cmd::SetAllowLan(on) => {
                 self.patch_live(json!({"allow-lan": on})).await?;
                 self.store.patch_file("config.yaml", "allow-lan", serde_yaml_ng::Value::Bool(on))?;
@@ -388,7 +669,7 @@ impl Backend {
                 self.store.patch_file("config.yaml", "mixed-port", serde_yaml_ng::Value::from(i64::from(port)))?;
                 self.store.patch_file("clash-verge.yaml", "mixed-port", serde_yaml_ng::Value::from(i64::from(port)))?;
                 let verge = self.store.load().verge;
-                if system_proxy_enabled().unwrap_or(false) { set_system_proxy(true, port, &verge.bypass)?; }
+                if verge.system_proxy { apply_os_proxy(&verge)?; }
                 Ok(Effect::notice("混合端口已更新"))
             }
             Cmd::SetTheme(mode) => { self.store.patch_verge("theme_mode", serde_yaml_ng::Value::String(mode))?; Ok(Effect::none()) }
@@ -405,10 +686,16 @@ impl Backend {
             Cmd::SetHomeCard { key, on } => { self.store.patch_home_card(&key, on)?; Ok(Effect::none()) }
             Cmd::SetLatencyUrl(url) => { self.store.patch_verge("default_latency_test", serde_yaml_ng::Value::String(url))?; Ok(Effect::notice("延迟测试链接已保存")) }
             Cmd::SetBypass(text) => {
-                self.store.patch_verge("system_proxy_bypass", serde_yaml_ng::Value::String(text.clone()))?;
+                let current = self.store.load().verge;
+                if current.enable_bypass_check && !current.proxy_auto_config && !bypass_ok(&text) {
+                    anyhow::bail!("无效的代理绕过格式");
+                }
+                self.store.patch_verge("system_proxy_bypass", serde_yaml_ng::Value::String(text))?;
                 self.store.patch_verge("use_default_bypass", serde_yaml_ng::Value::Bool(false))?;
-                let port = self.store.load().verge.mixed_port;
-                if system_proxy_enabled().unwrap_or(false) { set_system_proxy(true, port, &text)?; }
+                let verge = self.store.load().verge;
+                if verge.system_proxy {
+                    apply_os_proxy(&verge)?;
+                }
                 Ok(Effect::notice("绕过规则已保存"))
             }
             Cmd::SaveWebdav { url, user, pass } => {
@@ -419,7 +706,7 @@ impl Backend {
             }
             Cmd::ImportProfile(source) => self.import_profile(source).await,
             Cmd::DeleteProfile(uid) => { self.store.delete_profile(&uid)?; Ok(Effect::notice("订阅已删除")) }
-            Cmd::UpdateProfile(uid) => self.update_profile(&uid).await,
+            Cmd::UpdateProfile { uid, via } => self.update_profile(&uid, &via, true).await,
             Cmd::UpdateAllProfiles => self.update_all().await,
             Cmd::ActivateProfile(uid) => self.activate_profile(&uid).await,
             Cmd::ReorderProfile { uid, up } => { self.store.reorder(&uid, up)?; Ok(Effect::none()) }
@@ -440,14 +727,37 @@ impl Backend {
                 effect.viewer = Some(("运行时配置".into(), body, None));
                 Ok(effect)
             }
-            Cmd::SaveProfileFile { uid, body } => { self.store.save_profile_file(&uid, &body)?; Ok(Effect::notice("订阅文件已保存")) }
+            Cmd::SaveProfileFile { uid, body } => {
+                self.store.save_profile_file(&uid, &body)?;
+                if self.store.affects_runtime(&uid) {
+                    if let Some(current) = self.store.load().profiles.into_iter().find(|card| card.current).map(|card| card.uid) {
+                        let verge = self.store.load().verge;
+                        if let Ok(path) = self.store.write_runtime_from_profile(&current, &verge) {
+                            let _ = self.reload_path(&path).await;
+                        }
+                    }
+                }
+                let saved = self.join_notes(Some("订阅文件已保存".into())).unwrap_or_else(|| "订阅文件已保存".into());
+                Ok(Effect::notice(saved))
+            }
             Cmd::PatchVergeBool { key, on } => {
                 self.store.patch_verge(&key, serde_yaml_ng::Value::Bool(on))?;
+                if matches!(key.as_str(), "proxy_auto_config" | "use_default_bypass") && self.store.load().verge.system_proxy {
+                    apply_os_proxy(&self.store.load().verge)?;
+                }
                 Ok(Effect::notice("设置已保存"))
             }
             Cmd::PatchVergeText { key, value } => {
-                self.store.patch_verge(&key, serde_yaml_ng::Value::String(value))?;
-                Ok(Effect::notice("设置已保存"))
+                self.store.patch_verge(&key, serde_yaml_ng::Value::String(value.clone()))?;
+                if key == "clash_core" {
+                    self.restart_core().await?;
+                    Ok(Effect::notice("内核已切换"))
+                } else {
+                    if key == "proxy_host" && self.store.load().verge.system_proxy {
+                        apply_os_proxy(&self.store.load().verge)?;
+                    }
+                    Ok(Effect::notice("设置已保存"))
+                }
             }
             Cmd::PatchClashBool { key, on } => {
                 let mut body = serde_json::Map::new();
@@ -472,7 +782,10 @@ impl Backend {
                 Ok(Effect::notice("订阅名称已保存"))
             }
             Cmd::CreateProfile { kind, name } => {
-                self.store.create_profile(&kind, &name)?;
+                let uid = self.store.create_profile(&kind, &name)?;
+                if kind == "local" || kind == "remote" {
+                    let _ = self.store.ensure_links(&uid);
+                }
                 Ok(Effect::notice("订阅已创建"))
             }
             Cmd::SetSocks { port, enabled } => {
@@ -507,12 +820,106 @@ impl Backend {
             }
             Cmd::SaveDns(text) => {
                 self.store.save_dns(&text)?;
-                Ok(Effect::notice("DNS 配置已保存"))
+                let note = self.refresh_runtime().await;
+                Ok(Effect::notice(note.unwrap_or_else(|| "DNS 配置已保存".into())))
+            }
+            Cmd::SetDnsOverride { enabled, confirmation } => {
+                let uid = self.store.current_uid().context("没有正在使用的订阅")?;
+                let source = self.store.dns_source_for(&uid);
+                if enabled {
+                    if let Some(source) = source.as_ref() {
+                        if confirmation != *source {
+                            let mut effect = Effect::none();
+                            effect.dns_prompt = Some(source.clone());
+                            return Ok(effect);
+                        }
+                    }
+                }
+                self.store.save_profile_dns(&uid, enabled, if enabled { source } else { None })?;
+                let note = self.refresh_runtime().await;
+                let mut effect = Effect::notice(note.unwrap_or_else(|| {
+                    if enabled { "DNS 覆写已开启".into() } else { "DNS 覆写已关闭".into() }
+                }));
+                effect.dns_prompt = Some(String::new());
+                Ok(effect)
+            }
+            Cmd::SaveLatencyUrl { group, url } => {
+                if !url.trim().is_empty() && !valid_test_url(&url) {
+                    anyhow::bail!("延迟测试链接无效");
+                }
+                self.store.save_latency_url(&group, &url)?;
+                Ok(Effect::notice("延迟测试链接已保存"))
             }
             Cmd::SaveTunnels(rows) => {
                 self.store.save_tunnels(&rows)?;
                 Ok(Effect::notice("流量隧道已保存"))
             }
+            Cmd::SaveProfileForm(form) => {
+                self.store.save_profile_form(&form)?;
+                Ok(Effect::notice("订阅信息已保存"))
+            }
+            Cmd::OpenProfileFile(uid) => {
+                open_path(&self.store.profile_path(&uid)?)?;
+                Ok(Effect::none())
+            }
+            Cmd::OpenLinked { parent, kind } => {
+                let uid = self.store.ensure_link(&parent, &kind)?;
+                let body = self.store.read_profile_text(&uid)?;
+                let mut effect = Effect::none();
+                effect.viewer = Some((format!("订阅 {uid}"), body, Some(uid)));
+                Ok(effect)
+            }
+            Cmd::UpdateGeo => {
+                let (status, _) = self.call("PUT", "/configs/geo", None).await.context("更新地理数据失败")?;
+                if !(200..300).contains(&status) { anyhow::bail!("更新地理数据失败"); }
+                Ok(Effect::notice("地理数据已更新"))
+            }
+            Cmd::SaveTun(detail) => {
+                let enabled = self.store.load().verge.tun;
+                self.store.save_tun(&detail)?;
+                let dns = split_csv(&detail.dns_hijack);
+                let exclude = split_csv(&detail.route_exclude);
+                let _ = self.patch_live(json!({
+                    "tun": {
+                        "enable": enabled,
+                        "stack": detail.stack,
+                        "device": detail.device,
+                        "auto-route": detail.auto_route,
+                        "auto-redirect": detail.auto_redirect,
+                        "auto-detect-interface": detail.auto_detect,
+                        "strict-route": detail.strict_route,
+                        "mtu": detail.mtu,
+                        "dns-hijack": dns,
+                        "route-exclude-address": exclude
+                    }
+                })).await;
+                Ok(Effect::notice("虚拟网卡设置已保存"))
+            }
+            Cmd::UploadWebdav => {
+                let files = crate::webdav::upload(&self.store).await?;
+                let mut effect = Effect::notice("已上传到 WebDAV");
+                effect.webdav = Some(files);
+                Ok(effect)
+            }
+            Cmd::ListWebdav => {
+                let files = crate::webdav::list(&self.store).await?;
+                let mut effect = Effect::none();
+                effect.webdav = Some(files);
+                Ok(effect)
+            }
+            Cmd::DeleteWebdav(name) => {
+                let files = crate::webdav::delete(&self.store, &name).await?;
+                let mut effect = Effect::notice("WebDAV 备份已删除");
+                effect.webdav = Some(files);
+                Ok(effect)
+            }
+            Cmd::RestoreWebdav(name) => {
+                crate::webdav::restore(&self.store, &name).await?;
+                let path = self.store.runtime_path();
+                let _ = self.reload_path(&path).await;
+                Ok(Effect::notice("WebDAV 备份已恢复"))
+            }
+            Cmd::RunHotkey(func) => self.run_hotkey(func).await,
             other => self.dispatch_more(other).await,
         }
     }
@@ -563,12 +970,29 @@ impl Backend {
             }
             Cmd::InstallService => { run_service_tool(true)?; Ok(Effect::notice("已请求安装服务，请在系统提示中确认")) }
             Cmd::UninstallService => { run_service_tool(false)?; Ok(Effect::notice("已请求卸载服务，请在系统提示中确认")) }
-            Cmd::ApplyChain(nodes) => {
+            Cmd::ApplyChain { nodes, group } => {
+                let clearing = nodes.is_empty();
+                let exit = nodes.last().cloned();
                 let path = self.store.apply_chain(&nodes)?;
-                match self.reload_path(&path).await {
-                    Ok(()) => Ok(Effect::notice("链式代理已写入并重载")),
-                    Err(_) => Ok(Effect::notice("链式代理已写入，但内核没有响应")),
+                let reloaded = self.reload_path(&path).await.is_ok();
+                if !group.is_empty() {
+                    if let Some(name) = exit {
+                        let _ = self.call("PUT", &format!("/proxies/{}", encode(&group)), Some(json!({"name": name}))).await;
+                        let _ = self.store.record_selected(&group, &name);
+                    } else if clearing {
+                        let _ = self.call("PUT", &format!("/proxies/{}", encode(&group)), Some(json!({"name": "DIRECT"}))).await;
+                        let _ = self.store.record_selected(&group, "DIRECT");
+                        let _ = self.call("DELETE", "/connections", None).await;
+                    }
                 }
+                let text = if clearing {
+                    if reloaded { "链式代理已断开" } else { "链式代理已断开，但内核没有响应" }
+                } else if reloaded {
+                    "链式代理已写入并重载"
+                } else {
+                    "链式代理已写入，但内核没有响应"
+                };
+                Ok(Effect::notice(text))
             }
             Cmd::UpdateProvider { rules, name } => {
                 let kind = if rules { "rules" } else { "proxies" };
@@ -576,13 +1000,309 @@ impl Backend {
                 if !(200..300).contains(&status) { anyhow::bail!("更新集合失败"); }
                 Ok(Effect::notice(format!("{name} 更新成功")))
             }
+            Cmd::SetRedir { port, enabled } => {
+                self.store.set_listener("verge_redir_port", "verge_redir_enabled", "redir-port", port, enabled)?;
+                self.restart_core().await?;
+                Ok(Effect::notice("Redir 端口已保存"))
+            }
+            Cmd::SetTproxy { port, enabled } => {
+                self.store.set_listener("verge_tproxy_port", "verge_tproxy_enabled", "tproxy-port", port, enabled)?;
+                self.restart_core().await?;
+                Ok(Effect::notice("Tproxy 端口已保存"))
+            }
+            Cmd::SetController { address, secret, enabled } => {
+                if enabled && address.trim().is_empty() { anyhow::bail!("控制器地址不能为空"); }
+                if enabled && secret.trim().is_empty() { anyhow::bail!("访问密钥不能为空"); }
+                self.store.set_controller(enabled, &address, &secret)?;
+                self.restart_core().await?;
+                Ok(Effect::notice("外部控制器已保存"))
+            }
+            Cmd::SaveCors { private_network, origins } => {
+                self.store.save_cors(private_network, &origins)?;
+                self.restart_core().await?;
+                Ok(Effect::notice("跨域设置已保存"))
+            }
+            Cmd::RestartCore => {
+                self.restart_core().await?;
+                Ok(Effect::notice("内核已重启"))
+            }
+            Cmd::OpenUwp => {
+                open_uwp()?;
+                Ok(Effect::notice("已打开 UWP 工具"))
+            }
+            Cmd::ListIfaces => {
+                let mut effect = Effect::none();
+                effect.ifaces = Some(list_ifaces());
+                Ok(effect)
+            }
+            Cmd::SaveTests(tests) => {
+                self.store.save_tests(&tests)?;
+                Ok(Effect::notice("测试项已保存"))
+            }
+            Cmd::SaveTheme(theme) => {
+                self.store.save_theme(&theme)?;
+                Ok(Effect::notice("主题已保存"))
+            }
+            Cmd::UpgradeCore => self.upgrade_core().await,
+            Cmd::ImportBackup(path) => {
+                self.store.import_backup(&path)?;
+                Ok(Effect::notice("备份已导入"))
+            }
+            Cmd::ExportBackup { name, dest } => {
+                self.store.export_backup(&name, &dest)?;
+                Ok(Effect::notice("备份已导出"))
+            }
+            Cmd::SavePac(text) => {
+                self.store.patch_verge("pac_file_content", serde_yaml_ng::Value::String(text))?;
+                let verge = self.store.load().verge;
+                if verge.system_proxy {
+                    apply_os_proxy(&verge)?;
+                } else {
+                    publish_pac(&verge);
+                }
+                Ok(Effect::notice("PAC 已保存"))
+            }
+            Cmd::CheckUpdate => {
+                self.store.touch_last_check();
+                match newer_release(&self.direct).await? {
+                    Some(found) => {
+                        self.update_asset = found.asset.clone();
+                        let mut effect = Effect::notice("有新版本可用");
+                        effect.update = Some(found.page);
+                        effect.update_asset = Some(found.asset);
+                        Ok(effect)
+                    }
+                    None => {
+                        self.update_asset.clear();
+                        let mut effect = Effect::notice("当前已是最新版本");
+                        effect.update_asset = Some(String::new());
+                        Ok(effect)
+                    }
+                }
+            }
+            Cmd::DownloadUpdate => {
+                if self.update_asset.is_empty() {
+                    anyhow::bail!("没有可下载的安装包");
+                }
+                Ok(Effect::notice("开始下载更新"))
+            }
+            Cmd::CancelUpdate => {
+                self.update_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(Effect::notice("正在取消下载"))
+            }
+            Cmd::RepairService => {
+                run_service_tool(true)?;
+                Ok(Effect::notice("已请求修复服务，请在系统提示中确认"))
+            }
+            Cmd::ReinstallService => {
+                run_service_tool(true)?;
+                Ok(Effect::notice("已请求重新安装服务，请在系统提示中确认"))
+            }
+            Cmd::ContinueSidecar => {
+                self.prefer_sidecar = true;
+                Ok(Effect::notice("本次改为 Sidecar 运行"))
+            }
+            Cmd::Quit => {
+                self.shutdown_for_exit().await;
+                std::process::exit(0);
+            }
+            Cmd::RestartApp => {
+                let exe = std::env::current_exe().context("找不到当前程序")?;
+                std::process::Command::new(exe).spawn().context("无法重启应用")?;
+                self.shutdown_for_exit().await;
+                std::process::exit(0);
+            }
             _ => Ok(Effect::none()),
         }
     }
 
-    async fn delay_of(&self, name: &str) -> i64 {
+    async fn shutdown_for_exit(&mut self) {
+        let mut verge = self.store.load().verge;
+        if verge.system_proxy {
+            verge.system_proxy = false;
+            let _ = self.store.patch_verge("enable_system_proxy", serde_yaml_ng::Value::Bool(false));
+            let _ = apply_os_proxy(&verge);
+        }
+        // Only a core this process asked the service to start, and never while the original app is open.
+        self.stop_owned_core().await;
+        if let Some(mut child) = self.core.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    async fn run_hotkey(&mut self, func: String) -> Result<Effect> {
         let verge = self.store.load().verge;
-        delay_request(&self.direct, &self.pipe, &self.controller, &self.secret, name, &verge.latency_url, verge.latency_timeout).await
+        let name = crate::hotkey::canonical_hotkey(&func);
+        match name {
+            Some("clash_mode_rule" | "clash_mode_global" | "clash_mode_direct") => {
+                let mode = match name {
+                    Some("clash_mode_global") => "global",
+                    Some("clash_mode_direct") => "direct",
+                    _ => "rule",
+                };
+                self.patch_live(json!({"mode": mode})).await?;
+                let value = serde_yaml_ng::Value::String(mode.into());
+                let _ = self.store.patch_file("config.yaml", "mode", value.clone());
+                let _ = self.store.patch_file("clash-verge.yaml", "mode", value);
+                Ok(Effect::notice("代理模式已切换"))
+            }
+            Some("toggle_system_proxy") => {
+                let on = !verge.system_proxy;
+                self.store.patch_verge("enable_system_proxy", serde_yaml_ng::Value::Bool(on))?;
+                apply_os_proxy(&self.store.load().verge)?;
+                Ok(Effect::notice(if on { "系统代理已开启" } else { "系统代理已关闭" }))
+            }
+            Some("toggle_tun_mode") => {
+                let on = !verge.tun;
+                self.apply_tun(on).await
+            }
+            Some("reactivate_profiles") => {
+                let Some(uid) = self.store.load().profiles.into_iter().find(|card| card.current).map(|card| card.uid) else {
+                    anyhow::bail!("没有正在使用的订阅");
+                };
+                let verge = self.store.load().verge;
+                let path = self.store.write_runtime_from_profile(&uid, &verge)?;
+                let dns = self.store.take_dns_notice();
+                let enhance = self.store.take_enhance_notice();
+                let ok_note = Self::decorate_note("订阅已重新加载", dns.as_deref(), enhance.as_deref());
+                let fail_note = Self::decorate_note("订阅已重新生成，但内核没有响应", dns.as_deref(), enhance.as_deref());
+                match self.reload_path(&path).await {
+                    Ok(()) => {
+                        self.restore_selected(&uid).await;
+                        Ok(Effect::notice(ok_note))
+                    }
+                    Err(_) => Ok(Effect::notice(fail_note)),
+                }
+            }
+            Some("entry_lightweight_mode") => {
+                crate::tray::enter_lightweight();
+                Ok(Effect::none())
+            }
+            Some("open_or_close_dashboard") => {
+                crate::tray::toggle_main();
+                Ok(Effect::none())
+            }
+            _ => Ok(Effect::none()),
+        }
+    }
+
+    async fn upgrade_core(&mut self) -> Result<Effect> {
+        let verge = self.store.load().verge;
+        let Some(target) = find_core_binary(&verge.clash_core) else { anyhow::bail!("没有找到可用的内核"); };
+        let alpha = verge.clash_core.contains("alpha");
+        let latest = latest_core_version(alpha, verge.mixed_port).await?;
+        let installed = core_version_text(&target).unwrap_or_default();
+        if !installed.is_empty() && version_same(&installed, &latest) {
+            return Ok(Effect::notice("已经是最新内核版本"));
+        }
+        let url = core_package_url(alpha, &latest)?;
+        let bytes = download_bytes(&url, verge.mixed_port).await?;
+        let binary = unpack_core(&bytes)?;
+        if let Some(mut child) = self.core.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.core_since = None;
+        self.core_attempt = None;
+        self.core_note.clear();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        replace_core(&target, &binary)?;
+        Ok(Effect::notice("内核版本已更新"))
+    }
+
+    async fn restart_core(&mut self) -> Result<()> {
+        // Do not restart the installed service; the original app uses it too.
+        if let Some(mut child) = self.core.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.core_since = None;
+        self.core_attempt = None;
+        self.core_note.clear();
+        Ok(())
+    }
+
+
+    fn spawn_update_download(&self, tx: &std::sync::mpsc::Sender<Event>) {
+        let url = self.update_asset.clone();
+        if url.is_empty() {
+            let _ = tx.send(Event::Notice { ok: false, text: "没有可下载的安装包".into() });
+            return;
+        }
+        self.update_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let client = self.direct.clone();
+        let cancel = self.update_cancel.clone();
+        let tx = tx.clone();
+        let _ = tx.send(Event::UpdateBusy(true));
+        tokio::spawn(async move {
+            let result = async {
+                let response = client.get(&url).send().await.context("下载更新失败")?;
+                if !response.status().is_success() {
+                    anyhow::bail!("下载更新失败");
+                }
+                let bytes = response.bytes().await.context("下载更新失败")?;
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    anyhow::bail!("已取消下载");
+                }
+                let name = url.rsplit('/').next().unwrap_or("Clash.Verge-setup.bin");
+                let name = name.split('?').next().unwrap_or(name);
+                let path = std::env::temp_dir().join(name);
+                std::fs::write(&path, &bytes).context("无法保存安装包")?;
+                open_url(&path.display().to_string());
+                Ok::<(), anyhow::Error>(())
+            }.await;
+            match result {
+                Ok(()) => { let _ = tx.send(Event::Notice { ok: true, text: "安装程序已启动".into() }); }
+                Err(error) => { let _ = tx.send(Event::Notice { ok: false, text: friendly(&error) }); }
+            }
+            let _ = tx.send(Event::UpdateBusy(false));
+        });
+    }
+
+    async fn delay_of(&self, name: &str) -> i64 {
+        let url = self.store.load().verge.latency_url;
+        self.delay_of_url(name, &url).await
+    }
+
+    fn latency_target(&self, url: &str) -> String {
+        if url.trim().is_empty() { self.store.load().verge.latency_url } else { url.to_string() }
+    }
+
+    async fn delay_of_url(&self, name: &str, url: &str) -> i64 {
+        let timeout = self.store.load().verge.latency_timeout;
+        delay_request(&self.direct, &self.pipe, &self.controller, &self.secret, name, url, timeout).await
+    }
+
+    fn decorate_note(fallback: &str, dns: Option<&str>, enhance: Option<&str>) -> String {
+    match (dns, enhance) {
+        (Some(dns), Some(enhance)) => format!("{dns}\n{enhance}"),
+        (Some(dns), None) => dns.to_string(),
+        (None, Some(enhance)) => format!("{fallback}\n{enhance}"),
+        (None, None) => fallback.to_string(),
+    }
+}
+
+fn join_notes(&self, fallback: Option<String>) -> Option<String> {
+        let dns = self.store.take_dns_notice();
+        let enhance = self.store.take_enhance_notice();
+        match (fallback, dns, enhance) {
+            (_, Some(dns), Some(enhance)) => Some(format!("{dns}\n{enhance}")),
+            (_, Some(dns), None) => Some(dns),
+            (Some(fallback), None, Some(enhance)) => Some(format!("{fallback}\n{enhance}")),
+            (None, None, Some(enhance)) => Some(enhance),
+            (Some(fallback), None, None) => Some(fallback),
+            (None, None, None) => None,
+        }
+    }
+
+    async fn refresh_runtime(&mut self) -> Option<String> {
+        let state = self.store.load();
+        let uid = state.profiles.into_iter().find(|card| card.current).map(|card| card.uid)?;
+        let verge = state.verge.clone();
+        let path = self.store.write_runtime_from_profile(&uid, &verge).ok()?;
+        let _ = self.reload_path(&path).await;
+        self.join_notes(None)
     }
 
     async fn group_nodes(&self, group: &str) -> Result<Vec<String>> {
@@ -596,9 +1316,10 @@ impl Backend {
         let source = source.trim().to_string();
         if source.is_empty() { anyhow::bail!("请输入订阅链接"); }
         if source.starts_with("http://") || source.starts_with("https://") {
-            let (body, info) = self.download_profile(&source).await?;
-            if !body.contains(':') { anyhow::bail!("订阅内容不是有效的配置"); }
+            let (body, info, note) = self.download_profile(&source, &ProfileOption::default(), "direct").await?;
             let uid = self.store.import_local(&source, body, Some(source.clone()), info)?;
+            let _ = self.store.ensure_links(&uid);
+            let _ = self.store.note_profile_headers(&uid, note.home.as_deref(), note.interval);
             let current = self.store.load().profiles.into_iter().any(|item| item.uid == uid && item.current);
             if current { return self.activate_profile(&uid).await; }
             Ok(Effect::notice("订阅已导入"))
@@ -606,37 +1327,76 @@ impl Backend {
             let path = std::path::PathBuf::from(&source);
             if !path.is_file() { anyhow::bail!("找不到订阅文件"); }
             let body = std::fs::read_to_string(&path).context("读取订阅文件失败")?;
-            self.store.import_local(&source, body, None, TrafficInfo::default())?;
+            let uid = self.store.import_local(&source, body, None, TrafficInfo::default())?;
+            let _ = self.store.ensure_links(&uid);
             Ok(Effect::notice("订阅已导入"))
         }
     }
 
-    async fn download_profile(&self, url: &str) -> Result<(String, TrafficInfo)> {
-        let direct = self.direct.get(url).header("user-agent", "clash-verge/2.5.9").send().await;
-        let response = match direct {
-            Ok(response) if response.status().is_success() => response,
-            _ => self.proxied_client()?.get(url).header("user-agent", "clash-verge/2.5.9").send().await.context("导入订阅失败")?,
-        };
+    async fn download_profile(&self, url: &str, option: &ProfileOption, via: &str) -> Result<(String, TrafficInfo, FetchNote)> {
+        let client = self.fetch_client(option, via)?;
+        let agent = if option.user_agent.trim().is_empty() { "clash-verge/2.5.9" } else { option.user_agent.trim() };
+        let response = client.get(url).header("user-agent", agent).send().await.context("导入订阅失败")?;
         if !response.status().is_success() { anyhow::bail!("导入订阅失败"); }
-        let info = response.headers().get("subscription-userinfo").and_then(|value| value.to_str().ok()).map(parse_subscription_info).unwrap_or_default();
+        let mut info = TrafficInfo::default();
+        let mut note = FetchNote::default();
+        for (key, value) in response.headers() {
+            let key = key.as_str().to_ascii_lowercase();
+            let Ok(text) = value.to_str() else { continue; };
+            if key == "subscription-userinfo" || key.ends_with("-subscription-userinfo") {
+                info = parse_subscription_info(text);
+            } else if key == "profile-web-page-url" {
+                note.home = Some(text.trim().to_string());
+            } else if key == "profile-update-interval" {
+                note.interval = text.parse::<u64>().ok().map(|hours| hours.saturating_mul(60));
+            }
+        }
         let body = response.text().await.context("读取订阅失败")?;
-        Ok((body, info))
+        let body = body.trim_start_matches('\u{feff}').to_string();
+        let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(&body).context("订阅内容不是有效的配置")?;
+        let has_proxies = parsed.contains_key(serde_yaml_ng::Value::String("proxies".into()))
+            || parsed.contains_key(serde_yaml_ng::Value::String("proxy-providers".into()));
+        if !has_proxies { anyhow::bail!("订阅里没有节点或节点集合"); }
+        Ok((body, info, note))
     }
 
-    async fn update_profile(&mut self, uid: &str) -> Result<Effect> {
+    fn fetch_client(&self, option: &ProfileOption, via: &str) -> Result<Client> {
+        let (clash, system) = match via {
+            "direct" => (false, false),
+            "proxy" if option.self_proxy => (true, false),
+            "proxy" => (false, true),
+            _ if option.self_proxy => (true, false),
+            _ => (false, option.with_proxy),
+        };
+        let timeout = if option.timeout_seconds == 0 { 20 } else { option.timeout_seconds };
+        let mut builder = Client::builder().timeout(Duration::from_secs(timeout)).danger_accept_invalid_certs(option.invalid_certs);
+        if clash {
+            let port = self.store.load().verge.mixed_port;
+            builder = builder.proxy(Proxy::all(format!("http://127.0.0.1:{port}")).context("创建代理失败")?);
+        } else if !system {
+            builder = builder.no_proxy();
+        }
+        builder.build().context("创建下载客户端失败")
+    }
+
+    async fn update_profile(&mut self, uid: &str, via: &str, manual: bool) -> Result<Effect> {
         let card = self.store.profile_by_uid(uid)?;
         if card.url.is_empty() { anyhow::bail!("这个订阅没有更新地址"); }
-        let (body, info) = self.download_profile(&card.url).await?;
+        if !manual && !card.option.allow_auto {
+            return Ok(Effect::notice("已跳过禁止自动更新的订阅"));
+        }
+        let (body, info, note) = self.download_profile(&card.url, &card.option, via).await?;
         self.store.save_profile_file(uid, &body)?;
         self.store.update_profile_meta(uid, &info)?;
+        let _ = self.store.note_profile_headers(uid, note.home.as_deref(), note.interval);
         if card.current { let _ = self.activate_profile(uid).await; }
         Ok(Effect::notice("订阅已更新"))
     }
 
     async fn update_all(&mut self) -> Result<Effect> {
-        let ids = self.store.load().profiles.into_iter().filter(|item| item.kind == "remote" && !item.url.is_empty()).map(|item| item.uid).collect::<Vec<_>>();
+        let ids = self.store.load().profiles.into_iter().filter(|item| item.kind == "remote" && !item.url.is_empty() && item.option.allow_auto).map(|item| item.uid).collect::<Vec<_>>();
         if ids.is_empty() { anyhow::bail!("没有可更新的远程订阅"); }
-        for uid in ids { self.update_profile(&uid).await?; }
+        for uid in ids { self.update_profile(&uid, "saved", false).await?; }
         Ok(Effect::notice("订阅已全部更新"))
     }
 
@@ -644,9 +1404,63 @@ impl Backend {
         self.store.set_current(uid)?;
         let verge = self.store.load().verge;
         let path = self.store.write_runtime_from_profile(uid, &verge)?;
-        match self.reload_path(&path).await {
-            Ok(()) => Ok(Effect::notice("订阅已切换")),
-            Err(_) => Ok(Effect::notice("订阅已切换，但内核没有响应")),
+        let dns = self.store.take_dns_notice();
+        let enhance = self.store.take_enhance_notice();
+        let ok_note = Self::decorate_note("订阅已切换", dns.as_deref(), enhance.as_deref());
+        let fail_note = Self::decorate_note("订阅已切换，但内核没有响应", dns.as_deref(), enhance.as_deref());
+        let names = runtime_node_names(&path);
+        let reloaded = self.reload_path(&path).await.is_ok() && self.core_has_node(&names).await;
+        if reloaded {
+            self.restore_selected(uid).await;
+            return Ok(Effect::notice(ok_note));
+        }
+        if original_app_running() {
+            return Ok(Effect::notice("原版还在运行，订阅没有切到内核上"));
+        }
+        let mut snap = Snapshot::default();
+        let (_, service_running) = service_state();
+        if service_running && !self.prefer_sidecar {
+            if let Some(mut child) = self.core.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.pipe.clear();
+            self.start_service_core(&mut snap, &verge).await;
+            if snap.core_ok && self.core_has_node(&names).await {
+                self.restore_selected(uid).await;
+                return Ok(Effect::notice(ok_note));
+            }
+            if !snap.core_message.is_empty() {
+                return Ok(Effect::notice(snap.core_message));
+            }
+        }
+        Ok(Effect::notice(fail_note))
+    }
+
+    async fn restore_selected(&self, uid: &str) {
+        let Ok(card) = self.store.profile_by_uid(uid) else { return; };
+        for (group, node) in card.selected {
+            let _ = self.call("PUT", &format!("/proxies/{}", encode(&group)), Some(json!({"name": node}))).await;
+        }
+    }
+
+    async fn group_now(&self, group: &str) -> String {
+        self.get_json("/proxies")
+            .await
+            .ok()
+            .and_then(|body| body["proxies"][group]["now"].as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
+    async fn close_matching(&self, previous: &str) {
+        let Ok(body) = self.get_json("/connections").await else { return; };
+        let Some(list) = body.get("connections").and_then(|value| value.as_array()) else { return; };
+        for item in list {
+            let id = item.get("id").and_then(|value| value.as_str()).unwrap_or("");
+            let hit = item.get("chains").and_then(|value| value.as_array()).is_some_and(|chains| chains.iter().any(|chain| chain.as_str() == Some(previous)));
+            if hit && !id.is_empty() {
+                let _ = self.call("DELETE", &format!("/connections/{}", encode(id)), None).await;
+            }
         }
     }
 
@@ -676,6 +1490,7 @@ impl Backend {
         Ok(rows)
     }
 }
+#[derive(Clone)]
 struct LiveDump {
     version: String,
     mode: String,
@@ -701,6 +1516,13 @@ fn emit_effect(tx: &std::sync::mpsc::Sender<Event>, effect: Effect) {
     if let Some(rows) = effect.unlocks { let _ = tx.send(Event::Unlocks(rows)); }
     if let Some(row) = effect.unlock_item { let _ = tx.send(Event::UnlockItem(row)); }
     if let Some((title, body, profile_uid)) = effect.viewer { let _ = tx.send(Event::Viewer { title, body, profile_uid }); }
+    if let Some(files) = effect.webdav { let _ = tx.send(Event::Webdav(files)); }
+    if let Some(action) = effect.window { let _ = tx.send(Event::Window(action)); }
+    let update_asset = effect.update_asset.clone();
+    if let Some(url) = effect.update { let _ = tx.send(Event::UpdateAvailable { url, asset: update_asset.clone().unwrap_or_default() }); }
+    else if update_asset.is_some() { let _ = tx.send(Event::UpdateAvailable { url: String::new(), asset: update_asset.unwrap_or_default() }); }
+    if let Some(source) = effect.dns_prompt { let _ = tx.send(Event::DnsPrompt(source)); }
+    if let Some(rows) = effect.ifaces { let _ = tx.send(Event::Ifaces(rows)); }
 }
 
 async fn delay_request(client: &Client, pipe: &str, controller: &str, secret: &str, name: &str, url: &str, timeout: u64) -> i64 {
@@ -776,31 +1598,32 @@ fn mihomo_pipes() -> Vec<String> {
 }
 
 async fn pipe_http(pipe: &str, secret: &str, method: &str, path: &str, body: Option<Vec<u8>>) -> Result<(u16, Vec<u8>)> {
-    let pipe = pipe.to_string();
-    let secret = secret.to_string();
-    let method = method.to_string();
-    let path = path.to_string();
-    match tokio::task::spawn_blocking(move || pipe_http_blocking(&pipe, &secret, &method, &path, body)).await {
-        Ok(result) => result,
-        Err(_) => anyhow::bail!("内核请求被中断"),
-    }
-}
-
-fn pipe_http_blocking(pipe: &str, secret: &str, method: &str, path: &str, body: Option<Vec<u8>>) -> Result<(u16, Vec<u8>)> {
     #[cfg(windows)]
     {
-        use std::io::{Read, Write};
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe)
-            .with_context(|| format!("无法连接内核 {pipe}"))?;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let mut client = ClientOptions::new().open(pipe).with_context(|| format!("无法连接内核 {pipe}"))?;
         let request = http_bytes(method, path, secret, body.as_deref());
-        file.write_all(&request).context("写入内核请求失败")?;
-        let _ = file.flush();
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf).context("读取内核响应失败")?;
-        return try_parse_http(&buf).context("内核不完整响应");
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            client.write_all(&request).await.context("写入内核请求失败")?;
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                if let Some(parsed) = complete_http(&buf) {
+                    return Ok(parsed);
+                }
+                let read = client.read(&mut tmp).await.context("读取内核响应失败")?;
+                if read == 0 {
+                    return try_parse_http(&buf).context("内核不完整响应");
+                }
+                buf.extend_from_slice(&tmp[..read]);
+            }
+        })
+        .await;
+        return match outcome {
+            Ok(parsed) => parsed,
+            Err(_) => anyhow::bail!("内核没有响应"),
+        };
     }
     #[cfg(not(windows))]
     {
@@ -808,7 +1631,6 @@ fn pipe_http_blocking(pipe: &str, secret: &str, method: &str, path: &str, body: 
         anyhow::bail!("当前系统没有命名管道")
     }
 }
-
 
 fn http_bytes(method: &str, path: &str, secret: &str, body: Option<&[u8]>) -> Vec<u8> {
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
@@ -825,6 +1647,35 @@ fn http_bytes(method: &str, path: &str, secret: &str, body: Option<&[u8]>) -> Ve
         bytes.extend_from_slice(body);
     }
     bytes
+}
+
+
+fn complete_http(buf: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let sep = buf.windows(4).position(|item| item == b"\r\n\r\n")?;
+    let header = std::str::from_utf8(buf.get(..sep)?).ok()?;
+    let mut lines = header.split("\r\n");
+    let status = lines.next()?.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+    let mut length = None;
+    let mut chunked = false;
+    for line in lines {
+        let lower = line.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("content-length:") {
+            length = value.trim().parse::<usize>().ok();
+        } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            chunked = true;
+        }
+    }
+    let rest = buf.get(sep + 4..)?;
+    if chunked {
+        return decode_chunks(rest).map(|body| (status, body));
+    }
+    if let Some(length) = length {
+        return (rest.len() >= length).then(|| (status, rest[..length].to_vec()));
+    }
+    if matches!(status, 204 | 304) {
+        return Some((status, Vec::new()));
+    }
+    None
 }
 
 fn try_parse_http(buf: &[u8]) -> Option<(u16, Vec<u8>)> {
@@ -849,8 +1700,9 @@ fn try_parse_http(buf: &[u8]) -> Option<(u16, Vec<u8>)> {
     if let Some(length) = length {
         return rest.get(..length).map(|body| (status, body.to_vec()));
     }
+    // 204 No Content is a finished response: headers, then a closed empty body.
     if rest.is_empty() {
-        return None;
+        return Some((status, Vec::new()));
     }
     Some((status, rest.to_vec()))
 }
@@ -929,6 +1781,7 @@ fn parse_groups(body: &Json, mode: &str) -> Vec<ProxyGroup> {
         ProxyGroup {
             kind: item["type"].as_str().unwrap_or("").to_string(),
             now: item["now"].as_str().unwrap_or("").to_string(),
+            fixed: item["fixed"].as_str().unwrap_or("").to_string(),
             icon: item["icon"].as_str().unwrap_or("").to_string(),
             name,
             nodes,
@@ -1124,7 +1977,10 @@ fn take_chunk(buf: &mut Vec<u8>) -> Chunk {
 async fn stream_traffic(watch: tokio::sync::watch::Receiver<LiveTarget>, tx: std::sync::mpsc::Sender<Event>) {
     stream_socket(watch, tx, "traffic", |text, tx| {
         if let Ok(body) = serde_json::from_str::<Json>(text) {
-            let _ = tx.send(Event::Traffic { up: body["up"].as_u64().unwrap_or(0), down: body["down"].as_u64().unwrap_or(0) });
+            let up = body["up"].as_u64().unwrap_or(0);
+            let down = body["down"].as_u64().unwrap_or(0);
+            crate::tray::note_speed(up, down);
+            let _ = tx.send(Event::Traffic { up, down });
         }
     }).await;
 }
@@ -1184,6 +2040,134 @@ async fn stream_socket(mut watch: tokio::sync::watch::Receiver<LiveTarget>, tx: 
     }
 }
 
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_secs() as i64).unwrap_or(0)
+}
+
+fn profile_due(card: &ProfileCard, now: i64, attempted: Option<i64>) -> bool {
+    if card.kind != "remote" || card.url.is_empty() || !card.option.allow_auto || card.option.update_interval == 0 {
+        return false;
+    }
+    let interval = (card.option.update_interval as i64).saturating_mul(60);
+    let anchor = card.updated.unwrap_or(0).max(attempted.unwrap_or(0));
+    now >= anchor.saturating_add(interval)
+}
+
+fn bypass_ok(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return true;
+    }
+    let sep = if cfg!(windows) { ';' } else { ',' };
+    let mut parts = text.split(sep).map(str::trim).collect::<Vec<_>>();
+    if parts.last().is_some_and(|part| part.is_empty()) {
+        parts.pop();
+    }
+    !parts.is_empty() && parts.iter().all(|part| bypass_part(part))
+}
+
+fn bypass_part(part: &str) -> bool {
+    matches!(part, "localhost" | "<local>" | "localdomain") || is_domain(part) || is_ipv4(part) || is_ipv6(part)
+}
+
+fn is_domain(part: &str) -> bool {
+    domain_from(part.to_ascii_lowercase().as_bytes(), 0)
+}
+
+fn domain_from(bytes: &[u8], index: usize) -> bool {
+    if index >= bytes.len() || index > 253 {
+        return false;
+    }
+    if is_tld(bytes, index) {
+        return true;
+    }
+    if bytes[index] == b'*' && domain_from(bytes, index + 1) {
+        return true;
+    }
+    if let Some(next) = label_dot(bytes, index) {
+        return domain_from(bytes, next);
+    }
+    false
+}
+
+fn is_tld(bytes: &[u8], index: usize) -> bool {
+    let rest = &bytes[index..];
+    if rest == b"*" {
+        return true;
+    }
+    let (body, star) = rest.strip_suffix(b"*").map(|body| (body, true)).unwrap_or((rest, false));
+    let _ = star;
+    (2..=64).contains(&body.len()) && body.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+fn label_dot(bytes: &[u8], index: usize) -> Option<usize> {
+    let mut cursor = index;
+    if cursor >= bytes.len() || !is_label_byte(bytes[cursor]) {
+        return None;
+    }
+    while cursor < bytes.len() && is_label_byte(bytes[cursor]) {
+        cursor += 1;
+    }
+    if cursor < bytes.len() && bytes[cursor] == b'.' && cursor > index {
+        Some(cursor + 1)
+    } else {
+        None
+    }
+}
+
+fn is_label_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'*'
+}
+
+fn is_ipv4(part: &str) -> bool {
+    let (addr, cidr) = split_cidr(part);
+    if cidr.is_some() && cfg!(windows) {
+        return false;
+    }
+    if let Some(cidr) = cidr {
+        let Ok(bits) = cidr.parse::<u8>() else { return false };
+        if bits > 32 {
+            return false;
+        }
+    }
+    let nums = addr.split('.').collect::<Vec<_>>();
+    nums.len() == 4 && nums.iter().all(|item| !item.is_empty() && item.len() <= 3 && item.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+fn is_ipv6(part: &str) -> bool {
+    let (addr, cidr) = split_cidr(part);
+    if cidr.is_some() && cfg!(windows) {
+        return false;
+    }
+    if let Some(cidr) = cidr {
+        if cidr.is_empty() || cidr.len() > 3 || !cidr.chars().all(|ch| ch.is_ascii_digit()) {
+            return false;
+        }
+    }
+    addr.chars().filter(|ch| *ch == ':').count() >= 2 && addr.chars().all(|ch| ch.is_ascii_hexdigit() || ch == ':')
+}
+
+fn split_cidr(part: &str) -> (&str, Option<&str>) {
+    match part.split_once('/') {
+        Some((addr, cidr)) => (addr, Some(cidr)),
+        None => (part, None),
+    }
+}
+
+fn os_proxy_view() -> (bool, String, String) {
+    #[cfg(windows)]
+    {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let Ok(key) = hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings") else { return (false, String::new(), String::new()) };
+        let enabled = key.get_value::<u32, _>("ProxyEnable").unwrap_or(0) != 0;
+        let server = key.get_value::<String, _>("ProxyServer").unwrap_or_default();
+        let pac = key.get_value::<String, _>("AutoConfigURL").unwrap_or_default();
+        return (enabled, server, pac);
+    }
+    #[cfg(not(windows))]
+    { (false, String::new(), String::new()) }
+}
+
 fn system_proxy_enabled() -> Option<bool> {
     #[cfg(windows)]
     {
@@ -1196,21 +2180,108 @@ fn system_proxy_enabled() -> Option<bool> {
     None
 }
 
-fn set_system_proxy(on: bool, port: u16, bypass: &str) -> Result<()> {
+fn apply_os_proxy(verge: &VergeView) -> Result<()> {
+    publish_pac(verge);
+    let pac = verge.system_proxy && verge.proxy_auto_config;
+    if pac && !ensure_pac_server() {
+        anyhow::bail!("无法启动 PAC 服务");
+    }
+    let host = proxy_host(verge);
+    set_system_proxy(verge.system_proxy, pac, &host, verge.mixed_port, &effective_bypass(verge), "http://127.0.0.1:33331/pac")
+}
+
+fn publish_pac(verge: &VergeView) {
+    let body = render_pac(&verge.pac_file_content, &proxy_host(verge), verge.mixed_port);
+    if let Ok(mut slot) = pac_slot().lock() {
+        *slot = body;
+    }
+}
+
+fn proxy_host(verge: &VergeView) -> String {
+    let host = verge.proxy_host.trim();
+    if host.is_empty() || host == "0.0.0.0" { "127.0.0.1".into() } else { host.into() }
+}
+
+fn effective_bypass(verge: &VergeView) -> String {
+    let custom = verge.bypass.trim();
+    if !verge.use_default_bypass {
+        return if custom.is_empty() { DEFAULT_BYPASS.into() } else { custom.into() };
+    }
+    if custom.is_empty() || custom == DEFAULT_BYPASS {
+        return DEFAULT_BYPASS.into();
+    }
+    format!("{DEFAULT_BYPASS};{custom}")
+}
+
+const DEFAULT_BYPASS: &str = "localhost;127.*;192.168.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;*.local;<local>";
+const PAC_TEMPLATE: &str = "function FindProxyForURL(url, host) {\n  return \"PROXY %proxy_host%:%mixed-port%; SOCKS5 %proxy_host%:%mixed-port%; DIRECT;\";\n}\n";
+
+pub fn pac_source(raw: &str) -> String {
+    if raw.trim().is_empty() { PAC_TEMPLATE.to_string() } else { raw.to_string() }
+}
+
+fn render_pac(raw: &str, host: &str, port: u16) -> String {
+    let raw = if raw.trim().is_empty() { PAC_TEMPLATE } else { raw };
+    raw.replace("%mixed-port%", &port.to_string()).replace("%proxy_host%", host)
+}
+
+fn pac_slot() -> &'static Mutex<String> {
+    static SLOT: OnceLock<Mutex<String>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn ensure_pac_server() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| match std::net::TcpListener::bind("127.0.0.1:33331") {
+        Ok(listener) => {
+            std::thread::spawn(move || pac_loop(listener));
+            true
+        }
+        Err(_) => false,
+    })
+}
+
+fn pac_loop(listener: std::net::TcpListener) {
+    for mut stream in listener.incoming().flatten() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf);
+        let body = pac_slot().lock().map(|slot| slot.clone()).unwrap_or_default();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+    }
+}
+
+fn set_system_proxy(on: bool, pac: bool, host: &str, port: u16, bypass: &str, pac_url: &str) -> Result<()> {
     #[cfg(windows)]
     {
         let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
         let (key, _) = hkcu.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings").context("无法修改系统代理")?;
-        key.set_value("ProxyEnable", &if on { 1u32 } else { 0u32 }).context("无法修改系统代理")?;
-        if on {
-            key.set_value("ProxyServer", &format!("127.0.0.1:{port}")).context("无法修改系统代理")?;
+        if !on {
+            key.set_value("ProxyEnable", &0u32).context("无法修改系统代理")?;
+            let _ = key.delete_value("AutoConfigURL");
+        } else if pac {
+            key.set_value("ProxyEnable", &0u32).context("无法修改系统代理")?;
+            key.set_value("AutoConfigURL", &pac_url).context("无法修改系统代理")?;
+            key.set_value("ProxyOverride", &bypass).context("无法修改系统代理")?;
+        } else {
+            let _ = key.delete_value("AutoConfigURL");
+            key.set_value("ProxyEnable", &1u32).context("无法修改系统代理")?;
+            key.set_value("ProxyServer", &format!("{host}:{port}")).context("无法修改系统代理")?;
             key.set_value("ProxyOverride", &bypass).context("无法修改系统代理")?;
         }
         refresh_internet_settings();
         return Ok(());
     }
     #[cfg(not(windows))]
-    { let _ = (on, port, bypass); anyhow::bail!("请在系统设置中修改代理"); }
+    {
+        let _ = (on, pac, host, port, bypass, pac_url);
+        anyhow::bail!("请在系统设置中修改代理");
+    }
 }
 
 #[cfg(windows)]
@@ -1242,6 +2313,26 @@ fn set_auto_launch(on: bool) -> Result<()> {
     { let _ = on; anyhow::bail!("请在系统设置中修改开机自启"); }
 }
 
+
+fn mihomo_running() -> bool {
+    let Ok(output) = command("tasklist").args(["/FI", "IMAGENAME eq verge-mihomo.exe", "/NH"]).output() else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout).to_ascii_lowercase().contains("verge-mihomo.exe")
+}
+
+fn tun_adapter_present(device: &str) -> bool {
+    let Ok(output) = command("netsh").args(["interface", "show", "interface"]).output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    let mut names = vec!["mihomo".to_string(), "wintun".to_string()];
+    let device = device.trim().to_ascii_lowercase();
+    if !device.is_empty() {
+        names.push(device);
+    }
+    names.iter().any(|name| text.contains(name))
+}
 
 fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
@@ -1465,6 +2556,219 @@ fn open_path(path: &Path) -> Result<()> {
     { std::process::Command::new("xdg-open").arg(path).spawn().context("无法打开目录")?; Ok(()) }
 }
 
+pub fn diagnostic_text(service_running: bool, core_ok: bool, core_message: &str) -> String {
+    let (name, version, kernel) = system_facts();
+    let mode = if service_running { "Service" } else { "Sidecar" };
+    let core = if core_ok { "running" } else if core_message.is_empty() { "not running" } else { core_message };
+    format!(
+        "System Name: {name}\nSystem Version: {version}\nSystem kernel Version: {kernel}\nSystem Arch: {}\nVerge Version: 2.5.9\nRunning Mode: {mode}\nIs Admin: {}\nCore: {core}",
+        std::env::consts::ARCH,
+        is_admin(),
+    )
+}
+
+fn system_facts() -> (String, String, String) {
+    #[cfg(windows)]
+    {
+        let hive = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+        if let Ok(key) = hive.open_subkey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion") {
+            let product = key.get_value::<String, _>("ProductName").unwrap_or_else(|_| "Windows".into());
+            let display = key.get_value::<String, _>("DisplayVersion").unwrap_or_default();
+            let build = key.get_value::<String, _>("CurrentBuild").unwrap_or_default();
+            let version = if display.is_empty() { product.clone() } else { format!("{product} {display}") };
+            return ("Windows".into(), version, build);
+        }
+    }
+    (std::env::consts::OS.into(), String::new(), String::new())
+}
+
+fn is_admin() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn IsUserAnAdmin() -> i32;
+        }
+        unsafe { IsUserAnAdmin() != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+
+pub fn cached_icon_asset(url: &str) -> Option<String> {
+    let hash = icon_hash(url);
+    let dir = crate::store::app_home().join("icons").join("cache");
+    for ext in ["png", "jpg", "webp", "gif", "ico", "svg"] {
+        let name = format!("{hash}.{ext}");
+        if dir.join(&name).is_file() {
+            return Some(format!("icon-cache/{name}"));
+        }
+    }
+    None
+}
+
+pub fn store_inline_svg(markup: &str) -> Option<String> {
+    let markup = markup.trim();
+    if markup.len() > 256 * 1024 || !markup.to_ascii_lowercase().starts_with("<svg") {
+        return None;
+    }
+    let hash = icon_hash(markup);
+    let dir = crate::store::app_home().join("icons").join("cache");
+    let name = format!("{hash}.svg");
+    let path = dir.join(&name);
+    if !path.is_file() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&path, markup.as_bytes()).ok()?;
+    }
+    Some(format!("icon-cache/{name}"))
+}
+
+fn queue_group_icons(client: &Client, groups: &[ProxyGroup]) {
+    let urls = groups.iter().map(|group| group.icon.clone()).collect::<Vec<_>>();
+    queue_icon_list(client, &urls);
+}
+
+fn queue_icon_list(client: &Client, urls: &[String]) {
+    let mut started = 0;
+    for url in urls.iter().take(40) {
+        let url = url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        if cached_icon_asset(url).is_some() || !mark_icon(url) {
+            continue;
+        }
+        let client = client.clone();
+        let url = url.to_string();
+        tokio::spawn(async move {
+            if let Ok((bytes, ext)) = fetch_icon(&client, &url).await {
+                let _ = write_icon(&url, &ext, &bytes);
+            }
+            clear_icon(&url);
+        });
+        started += 1;
+        if started >= 2 {
+            break;
+        }
+    }
+}
+
+fn icon_flights() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static FLIGHTS: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    FLIGHTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn mark_icon(url: &str) -> bool {
+    icon_flights().lock().map(|mut slot| slot.insert(url.to_string())).unwrap_or(false)
+}
+
+fn clear_icon(url: &str) {
+    if let Ok(mut slot) = icon_flights().lock() {
+        slot.remove(url);
+    }
+}
+
+fn icon_hash(url: &str) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in url.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+async fn fetch_icon(client: &Client, url: &str) -> Result<(Vec<u8>, &'static str)> {
+    let response = client.get(url).send().await.context("图标下载失败")?;
+    if !response.status().is_success() {
+        anyhow::bail!("图标下载失败");
+    }
+    let bytes = response.bytes().await.context("图标下载失败")?;
+    if bytes.len() > 1024 * 1024 {
+        anyhow::bail!("图标过大");
+    }
+    let ext = icon_ext(&bytes).context("图标格式不支持")?;
+    Ok((bytes.to_vec(), ext))
+}
+
+fn icon_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("webp")
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        Some("ico")
+    } else if is_svg(bytes) {
+        Some("svg")
+    } else {
+        None
+    }
+}
+
+fn is_svg(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else { return false };
+    let lower = text.trim_start().to_ascii_lowercase();
+    !lower.starts_with("<!doctype html") && !lower.starts_with("<html") && (lower.starts_with("<svg") || lower.contains("<svg"))
+}
+
+fn write_icon(url: &str, ext: &str, bytes: &[u8]) -> Result<()> {
+    let dir = crate::store::app_home().join("icons").join("cache");
+    std::fs::create_dir_all(&dir).context("创建图标缓存失败")?;
+    let path = dir.join(format!("{}.{ext}", icon_hash(url)));
+    std::fs::write(path, bytes).context("保存图标失败")
+}
+
+pub fn pick_file(title: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        return pick_file_windows(title, "", false);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        None
+    }
+}
+
+pub fn pick_save(title: &str, suggested: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        return pick_file_windows(title, suggested, true);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, suggested);
+        None
+    }
+}
+
+fn launch_script(path: &str) {
+    let path = path.trim();
+    if path.is_empty() || !Path::new(path).is_file() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let file: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(hwnd: *mut core::ffi::c_void, operation: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+        }
+        unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 0); }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command(path).spawn();
+    }
+}
+
 pub fn open_url(url: &str) {
     #[cfg(windows)]
     {
@@ -1533,9 +2837,28 @@ fn apply_live(snap: &mut Snapshot, live: LiveDump, service_running: bool) {
 
 impl Backend {
     async fn boot_core(&mut self, snap: &mut Snapshot, verge: &VergeView, service_running: bool) {
-        // The service already owns the core. Spawning another console process
-        // just to probe a dead port flashes a terminal and fights the service.
-        if service_running {
+        if let Ok(live) = self.pull_live(verge).await {
+            apply_live(snap, live, service_running && self.core.is_none());
+            if verge.system_proxy {
+                let _ = apply_os_proxy(verge);
+            }
+            return;
+        }
+        // The installed app stops the service core on exit. Do not replace that core while it is still open.
+        if original_app_running() {
+            snap.core_ok = false;
+            snap.core_message = "内核没有响应".into();
+            return;
+        }
+        if service_running && !self.prefer_sidecar {
+            if let Some(mut child) = self.core.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.start_service_core(snap, verge).await;
+            return;
+        }
+        if mihomo_running() && self.core.is_none() {
             snap.core_ok = false;
             snap.core_message = "内核没有响应".into();
             return;
@@ -1544,7 +2867,12 @@ impl Backend {
             Ensure::Spawned => {
                 tokio::time::sleep(Duration::from_millis(800)).await;
                 match self.pull_live(verge).await {
-                    Ok(live) => apply_live(snap, live, service_running),
+                    Ok(live) => {
+                        apply_live(snap, live, false);
+                        if verge.system_proxy {
+                            let _ = apply_os_proxy(verge);
+                        }
+                    }
                     Err(_) => {
                         snap.core_ok = false;
                         snap.core_message = "正在启动".into();
@@ -1555,6 +2883,82 @@ impl Backend {
                 snap.core_ok = false;
                 snap.core_message = message;
             }
+        }
+    }
+
+    async fn start_service_core(&mut self, snap: &mut Snapshot, verge: &VergeView) {
+        let Some(core) = trusted_core_binary(&verge.clash_core).or_else(|| find_core_binary(&verge.clash_core)) else {
+            snap.core_ok = false;
+            snap.core_message = "没有找到可用的内核".into();
+            return;
+        };
+        let controller = normalize_controller(&verge.controller);
+        let started = match self.ask_service_core(&core, verge, &controller).await {
+            Ok(session) => Some(session),
+            Err(error) if core_busy(&error) && !original_app_running() => {
+                let _ = command("taskkill").args(["/F", "/IM", "verge-mihomo.exe"]).output();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                match self.ask_service_core(&core, verge, &controller).await {
+                    Ok(session) => Some(session),
+                    Err(error) => {
+                        snap.core_ok = false;
+                        snap.core_message = error.to_string();
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                snap.core_ok = false;
+                snap.core_message = error.to_string();
+                return;
+            }
+        };
+        self.service_session = started;
+        self.pipe.clear();
+        for _ in 0..25 {
+            if let Ok(live) = self.pull_live(verge).await {
+                apply_live(snap, live, true);
+                if verge.tun && !self.tun_is_up().await {
+                    let _ = self.patch_live(json!({"tun": {"enable": true}})).await;
+                    if let Ok(live) = self.pull_live(verge).await {
+                        apply_live(snap, live, true);
+                    }
+                }
+                if verge.system_proxy {
+                    let _ = apply_os_proxy(verge);
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        snap.core_ok = false;
+        snap.core_message = "服务没有把内核拉起来".into();
+    }
+
+    async fn ask_service_core(&self, core: &Path, verge: &VergeView, controller: &str) -> Result<crate::elevate::ServiceSession> {
+        crate::elevate::start_privileged_core(&self.store.home, core, controller, &verge.secret, verge.tun).await
+    }
+
+    async fn stop_owned_core(&mut self) {
+        let Some(session) = self.service_session.take() else { return };
+        if original_app_running() {
+            self.service_session = Some(session);
+            return;
+        }
+        let _ = crate::elevate::stop_owned_core(&self.store.home, &session).await;
+    }
+
+    async fn revive(&mut self, verge: &VergeView) -> Result<()> {
+        if self.core_up().await {
+            return Ok(());
+        }
+        let mut snap = Snapshot::default();
+        let (_, running) = service_state();
+        self.boot_core(&mut snap, verge, running).await;
+        if snap.core_ok {
+            Ok(())
+        } else {
+            anyhow::bail!("{}", snap.core_message)
         }
     }
 
@@ -1629,6 +3033,47 @@ fn core_unreachable(error: &anyhow::Error) -> bool {
         || text.contains("os error 10061")
         || text.contains("os error 10054")
         || text.contains("actively refused")
+        || text.contains("os error 109")
+        || text.contains("os error 232")
+        || text.contains("os error 233")
+        || text.contains("broken pipe")
+        || text.contains("无法连接内核")
+        || text.contains("内核没有响应")
+        || text.contains("读取内核响应失败")
+        || text.contains("内核不完整响应")
+}
+
+
+fn runtime_node_names(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text) else { return Vec::new() };
+    let Some(list) = doc.get("proxies").and_then(|value| value.as_sequence()) else { return Vec::new() };
+    list.iter().filter_map(|item| item.get("name").and_then(|value| value.as_str()).filter(|name| !name.is_empty()).map(str::to_string)).collect()
+}
+
+fn original_app_running() -> bool {
+    let Ok(output) = command("tasklist").args(["/FI", "IMAGENAME eq clash-verge.exe", "/NH"]).output() else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout).to_ascii_lowercase().contains("clash-verge.exe")
+}
+
+fn core_busy(error: &anyhow::Error) -> bool {
+    let text = error.to_string();
+    text.contains("still running") || text.contains("second core") || text.contains("已经有内核")
+}
+
+fn trusted_core_binary(preferred: &str) -> Option<PathBuf> {
+    let names = core_file_names(preferred);
+    for dir in install_dirs() {
+        for name in &names {
+            let path = dir.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn find_core_binary(preferred: &str) -> Option<PathBuf> {
@@ -1723,21 +3168,50 @@ fn spawn_core(bin: &Path, home: &Path, config: &Path) -> std::io::Result<Child> 
         .spawn()
 }
 
-async fn newer_release(client: &Client) -> Option<String> {
+struct Release {
+    page: String,
+    asset: String,
+}
+
+async fn newer_release(client: &Client) -> Result<Option<Release>> {
     let response = client
         .get("https://api.github.com/repos/clash-verge-rev/clash-verge-rev/releases/latest")
         .header("User-Agent", "Clash-Verge")
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .ok()?;
+        .context("检查更新失败")?;
     if !response.status().is_success() {
-        return None;
+        anyhow::bail!("检查更新失败");
     }
-    let body: Json = response.json().await.ok()?;
-    let tag = body["tag_name"].as_str()?;
-    let url = body["html_url"].as_str().unwrap_or("https://github.com/clash-verge-rev/clash-verge-rev/releases/latest");
-    version_is_newer(tag, "2.5.9").then(|| url.to_string())
+    let body: Json = response.json().await.context("检查更新失败")?;
+    let Some(tag) = body["tag_name"].as_str() else { anyhow::bail!("检查更新失败"); };
+    let page = body["html_url"].as_str().unwrap_or("https://github.com/clash-verge-rev/clash-verge-rev/releases/latest").to_string();
+    let asset = setup_asset(&body["assets"]);
+    Ok(version_is_newer(tag, "2.5.9").then(|| Release { page, asset }))
+}
+
+fn setup_asset(assets: &Json) -> String {
+    let Some(list) = assets.as_array() else { return String::new() };
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else if cfg!(target_arch = "x86") { "x86" } else { "x64" };
+    let mut fallback = String::new();
+    for asset in list {
+        let name = asset["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        let url = asset["browser_download_url"].as_str().unwrap_or("");
+        if url.is_empty() || !setup_name(&name) { continue; }
+        if name.contains(arch) { return url.to_string(); }
+        if fallback.is_empty() { fallback = url.to_string(); }
+    }
+    fallback
+}
+
+fn setup_name(name: &str) -> bool {
+    #[cfg(windows)]
+    { name.ends_with(".exe") && name.contains("setup") }
+    #[cfg(target_os = "macos")]
+    { name.ends_with(".dmg") }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    { name.ends_with(".appimage") || name.ends_with(".deb") }
 }
 
 fn version_is_newer(tag: &str, current: &str) -> bool {
@@ -1753,3 +3227,396 @@ fn version_is_newer(tag: &str, current: &str) -> bool {
 }
 
 
+
+fn split_csv(text: &str) -> Vec<String> {
+    text.split([',', '\n', ';']).map(str::trim).filter(|item| !item.is_empty()).map(str::to_string).collect()
+}
+
+
+fn open_uwp() -> Result<()> {
+    #[cfg(windows)]
+    {
+        let tool = find_tool("enableLoopback.exe").context("没有找到 UWP 工具")?;
+        let file: Vec<u16> = tool.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let op: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(hwnd: *mut core::ffi::c_void, operation: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+        }
+        let code = unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+        if code <= 32 { anyhow::bail!("无法打开 UWP 工具"); }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("当前系统没有 UWP 工具")
+    }
+}
+
+fn list_ifaces() -> Vec<NetIface> {
+    #[cfg(windows)]
+    {
+        return windows_ifaces();
+    }
+    #[cfg(not(windows))]
+    {
+        unix_ifaces()
+    }
+}
+
+#[cfg(windows)]
+fn windows_ifaces() -> Vec<NetIface> {
+    let script = r#"$adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Select-Object Name, MacAddress); $addrs = @(Get-NetIPAddress -ErrorAction SilentlyContinue | Select-Object InterfaceAlias, IPAddress, AddressFamily); @{ adapters = $adapters; addrs = $addrs } | ConvertTo-Json -Depth 4 -Compress"#;
+    let output = command("powershell").args(["-NoProfile", "-Command", script]).output();
+    let Ok(output) = output else { return Vec::new() };
+    if !output.status.success() { return Vec::new(); }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Ok(body) = serde_json::from_str::<Json>(text.trim()) else { return Vec::new() };
+    let mut rows: Vec<NetIface> = json_rows(&body["adapters"]).into_iter().filter_map(|item| {
+        let name = item["Name"].as_str().unwrap_or("").trim().to_string();
+        if name.is_empty() { return None; }
+        Some(NetIface { name, mac: item["MacAddress"].as_str().unwrap_or("").to_string(), v4: Vec::new(), v6: Vec::new() })
+    }).collect();
+    for item in json_rows(&body["addrs"]) {
+        let name = item["InterfaceAlias"].as_str().unwrap_or("").trim();
+        let ip = item["IPAddress"].as_str().unwrap_or("").trim().to_string();
+        if name.is_empty() || ip.is_empty() || ip.starts_with("127.") || ip == "::1" { continue; }
+        let family = item["AddressFamily"].as_str().unwrap_or("").to_ascii_lowercase();
+        let v6 = family.contains("v6") || item["AddressFamily"].as_i64() == Some(23);
+        let Some(row) = rows.iter_mut().find(|row| row.name == name) else { continue };
+        if v6 { row.v6.push(ip); } else { row.v4.push(ip); }
+    }
+    rows
+}
+
+#[cfg(not(windows))]
+fn unix_ifaces() -> Vec<NetIface> {
+    let root = std::path::Path::new("/sys/class/net");
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    entries.filter_map(|entry| entry.ok()).filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == "lo" { return None; }
+        let mac = std::fs::read_to_string(entry.path().join("address")).unwrap_or_default().trim().to_string();
+        Some(NetIface { name, mac, v4: Vec::new(), v6: Vec::new() })
+    }).collect()
+}
+
+fn json_rows(value: &Json) -> Vec<Json> {
+    if let Some(rows) = value.as_array() {
+        rows.clone()
+    } else if value.is_object() {
+        vec![value.clone()]
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+fn restart_windows_service() -> Result<()> { control_windows_service(true) }
+
+#[cfg(windows)]
+fn stop_windows_service() -> Result<()> { control_windows_service(false) }
+
+#[cfg(windows)]
+fn control_windows_service(start_again: bool) -> Result<()> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> *mut core::ffi::c_void;
+        fn OpenServiceW(scm: *mut core::ffi::c_void, name: *const u16, access: u32) -> *mut core::ffi::c_void;
+        fn ControlService(service: *mut core::ffi::c_void, control: u32, status: *mut ServiceState) -> i32;
+        fn StartServiceW(service: *mut core::ffi::c_void, argc: u32, argv: *const *const u16) -> i32;
+        fn QueryServiceStatus(service: *mut core::ffi::c_void, status: *mut ServiceState) -> i32;
+        fn CloseServiceHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    #[repr(C)]
+    struct ServiceState {
+        service_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        check_point: u32,
+        wait_hint: u32,
+    }
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_START: u32 = 0x0010;
+    const SERVICE_STOP: u32 = 0x0020;
+    const SERVICE_CONTROL_STOP: u32 = 1;
+    const SERVICE_STOPPED: u32 = 1;
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() { anyhow::bail!("无法打开服务管理器"); }
+        let mut opened = std::ptr::null_mut();
+        for name in ["clash_verge_service", "clash-verge-service", "ClashVergeService"] {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let service = OpenServiceW(scm, wide.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
+            if !service.is_null() {
+                opened = service;
+                break;
+            }
+        }
+        if opened.is_null() {
+            CloseServiceHandle(scm);
+            anyhow::bail!("没有找到 Clash Verge 服务");
+        }
+        let mut status = ServiceState { service_type: 0, current_state: 0, controls_accepted: 0, win32_exit_code: 0, service_specific_exit_code: 0, check_point: 0, wait_hint: 0 };
+        let _ = ControlService(opened, SERVICE_CONTROL_STOP, &mut status);
+        for _ in 0..20 {
+            if QueryServiceStatus(opened, &mut status) != 0 && status.current_state == SERVICE_STOPPED { break; }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let started = if start_again { StartServiceW(opened, 0, std::ptr::null()) } else { 1 };
+        CloseServiceHandle(opened);
+        CloseServiceHandle(scm);
+        if started == 0 { anyhow::bail!("无法启动 Clash Verge 服务"); }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn restart_windows_service() -> Result<()> {
+    anyhow::bail!("当前系统没有 Clash Verge 服务")
+}
+
+#[cfg(not(windows))]
+fn stop_windows_service() -> Result<()> { Ok(()) }
+
+#[cfg(windows)]
+fn pick_file_windows(title: &str, suggested: &str, save: bool) -> Option<String> {
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileName) -> i32;
+        fn GetSaveFileNameW(ofn: *mut OpenFileName) -> i32;
+    }
+    #[repr(C)]
+    struct OpenFileName {
+        struct_size: u32,
+        owner: *mut core::ffi::c_void,
+        instance: *mut core::ffi::c_void,
+        filter: *const u16,
+        custom_filter: *mut u16,
+        max_custom: u32,
+        filter_index: u32,
+        file: *mut u16,
+        max_file: u32,
+        file_title: *mut u16,
+        max_title: u32,
+        initial_dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        file_offset: u16,
+        file_extension: u16,
+        def_ext: *const u16,
+        cust_data: isize,
+        hook: *mut core::ffi::c_void,
+        template: *const u16,
+        reserved: *mut core::ffi::c_void,
+        reserved_flags: u32,
+        flags_ex: u32,
+    }
+    let mut buffer = vec![0u16; 1024];
+    for (index, unit) in suggested.encode_utf16().enumerate() {
+        if index + 1 >= buffer.len() { break; }
+        buffer[index] = unit;
+    }
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let filter: Vec<u16> = if save {
+        "备份\0*.zip\0\0".encode_utf16().collect()
+    } else {
+        "所有文件\0*.*\0\0".encode_utf16().collect()
+    };
+    let mut dialog = OpenFileName {
+        struct_size: 0,
+        owner: std::ptr::null_mut(),
+        instance: std::ptr::null_mut(),
+        filter: filter.as_ptr(),
+        custom_filter: std::ptr::null_mut(),
+        max_custom: 0,
+        filter_index: 1,
+        file: buffer.as_mut_ptr(),
+        max_file: buffer.len() as u32,
+        file_title: std::ptr::null_mut(),
+        max_title: 0,
+        initial_dir: std::ptr::null(),
+        title: title.as_ptr(),
+        flags: 0x00080000 | 0x00001000 | 0x00000800 | if save { 0x2 } else { 0 },
+        file_offset: 0,
+        file_extension: 0,
+        def_ext: std::ptr::null(),
+        cust_data: 0,
+        hook: std::ptr::null_mut(),
+        template: std::ptr::null(),
+        reserved: std::ptr::null_mut(),
+        reserved_flags: 0,
+        flags_ex: 0,
+    };
+    dialog.struct_size = std::mem::size_of::<OpenFileName>() as u32;
+    let ok = unsafe { if save { GetSaveFileNameW(&mut dialog) } else { GetOpenFileNameW(&mut dialog) } };
+    if ok == 0 { return None; }
+    let end = buffer.iter().position(|ch| *ch == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}
+
+
+async fn latest_core_version(alpha: bool, port: u16) -> Result<String> {
+    let url = if alpha {
+        "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/version.txt"
+    } else {
+        "https://github.com/MetaCubeX/mihomo/releases/latest/download/version.txt"
+    };
+    let text = download_text(url, port).await?;
+    let version = text.trim().to_string();
+    if !usable_version(&version) {
+        anyhow::bail!("无法读取内核版本");
+    }
+    Ok(version)
+}
+
+fn usable_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && version.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+}
+
+fn version_same(installed: &str, latest: &str) -> bool {
+    installed.trim().trim_start_matches('v').eq_ignore_ascii_case(latest.trim().trim_start_matches('v'))
+}
+
+fn core_package_url(alpha: bool, version: &str) -> Result<String> {
+    let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "mihomo-windows-amd64-v2",
+        ("windows", "x86") => "mihomo-windows-386",
+        ("windows", "aarch64") => "mihomo-windows-arm64",
+        ("macos", "x86_64") if alpha => "mihomo-darwin-amd64-v1-go122",
+        ("macos", "x86_64") => "mihomo-darwin-amd64-v2-go122",
+        ("macos", "aarch64") => "mihomo-darwin-arm64-go122",
+        ("linux", "x86_64") => "mihomo-linux-amd64-v2",
+        ("linux", "x86") => "mihomo-linux-386",
+        ("linux", "aarch64") => "mihomo-linux-arm64",
+        ("linux", "arm") => "mihomo-linux-armv7",
+        ("linux", "riscv64") => "mihomo-linux-riscv64",
+        ("linux", "loongarch64") => "mihomo-linux-loong64",
+        _ => anyhow::bail!("当前系统没有可下载的内核"),
+    };
+    let extension = if cfg!(windows) { "zip" } else { "gz" };
+    let base = if alpha {
+        "https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha"
+    } else {
+        "https://github.com/MetaCubeX/mihomo/releases/download"
+    };
+    if alpha {
+        Ok(format!("{base}/{asset}-{version}.{extension}"))
+    } else {
+        Ok(format!("{base}/{version}/{asset}-{version}.{extension}"))
+    }
+}
+
+async fn download_text(url: &str, port: u16) -> Result<String> {
+    let bytes = download_bytes(url, port).await?;
+    String::from_utf8(bytes).context("内核版本内容无效")
+}
+
+async fn download_bytes(url: &str, port: u16) -> Result<Vec<u8>> {
+    let mut last = None;
+    for proxy in [None, Some(format!("http://127.0.0.1:{port}"))] {
+        match fetch_bytes(url, proxy.as_deref()).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("下载内核失败")))
+}
+
+async fn fetch_bytes(url: &str, proxy: Option<&str>) -> Result<Vec<u8>> {
+    let mut builder = Client::builder().timeout(Duration::from_secs(180));
+    builder = if let Some(proxy) = proxy {
+        builder.proxy(reqwest::Proxy::all(proxy).context("创建代理失败")?)
+    } else {
+        builder.no_proxy()
+    };
+    let response = builder.build().context("创建下载客户端失败")?.get(url).send().await.context("下载内核失败")?;
+    if !response.status().is_success() {
+        anyhow::bail!("下载内核失败 {}", response.status());
+    }
+    let bytes = response.bytes().await.context("下载内核失败")?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        anyhow::bail!("内核安装包过大");
+    }
+    Ok(bytes.to_vec())
+}
+
+fn core_version_text(path: &Path) -> Option<String> {
+    let output = command(path).arg("-v").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = if text.trim().is_empty() { String::from_utf8_lossy(&output.stderr).to_string() } else { text.to_string() };
+    text.split_whitespace().find(|part| part.chars().next().is_some_and(|ch| ch == 'v' || ch.is_ascii_digit())).map(|part| part.trim_start_matches('v').to_string())
+}
+
+fn unpack_core(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        return inflate_gzip(bytes);
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("内核安装包无效")?;
+    let mut best: Option<Vec<u8>> = None;
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).context("读取内核安装包失败")?;
+        if file.is_dir() { continue; }
+        let Ok(raw_name) = file.name() else { continue };
+        let name = raw_name.to_ascii_lowercase();
+        if !(name.contains("mihomo") || name.ends_with(".exe")) { continue; }
+        let mut data = Vec::new();
+        std::io::copy(&mut file, &mut data).context("解压内核失败")?;
+        if best.as_ref().map(|current| data.len() > current.len()).unwrap_or(true) {
+            best = Some(data);
+        }
+    }
+    best.context("安装包里没有内核文件")
+}
+
+fn inflate_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
+    let path = std::env::temp_dir().join("clash-verge-core.gz");
+    std::fs::write(&path, bytes).context("写入临时文件失败")?;
+    let output = command("gzip").arg("-dc").arg(&path).output().context("无法解压内核")?;
+    let _ = std::fs::remove_file(&path);
+    if !output.status.success() || output.stdout.is_empty() {
+        anyhow::bail!("解压内核失败");
+    }
+    Ok(output.stdout)
+}
+
+fn replace_core(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().context("内核路径无效")?;
+    let staging = parent.join(format!(".{}.new", target.file_name().and_then(|name| name.to_str()).unwrap_or("core")));
+    std::fs::write(&staging, bytes).context("写入内核失败")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755));
+    }
+    let backup = target.with_extension("old");
+    let _ = std::fs::remove_file(&backup);
+    if target.exists() {
+        std::fs::rename(target, &backup).context("内核文件正在使用，请先退出占用它的程序")?;
+    }
+    if let Err(error) = std::fs::rename(&staging, target) {
+        let _ = std::fs::rename(&backup, target);
+        return Err(error).context("写入内核失败");
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_test_url(url: &str) -> bool {
+    let url = url.trim();
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    let Some(rest) = rest else { return false };
+    if rest.is_empty() { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map(|(_, host)| host).unwrap_or(host);
+    let host = if let Some(stripped) = host.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+}

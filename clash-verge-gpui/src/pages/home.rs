@@ -13,7 +13,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::ElementExt as _;
-use gpui_kit::{div, px, relative, rgb, Bounds, Context, Global, InteractiveElement as _, IntoElement, MouseButton, ParentElement, Pixels, SharedString, Window};
+use gpui_kit::base::Popup;
+use gpui_kit::{div, px, relative, rgb, Anchor, Bounds, Context, Global, InteractiveElement as _, IntoElement, MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement as _};
 
 use crate::app::VergeApp;
 use crate::bridge::open_url;
@@ -24,7 +25,6 @@ const HOME_PAIR_MIN: f32 = 236.;
 
 impl VergeApp {
     pub(crate) fn home_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        cx.default_global::<HomePickState>().menu = None;
         let cards = self.snap.verge.home_cards.clone();
         let mut top: Vec<gpui_kit::AnyElement> = Vec::new();
         if cards.profile {
@@ -57,6 +57,13 @@ impl VergeApp {
         let actions = h_flex()
             .gap_2()
             .items_center()
+            .child(
+                Button::new("home-lite")
+                    .ghost()
+                    .small()
+                    .label(self.say("轻量模式", "Lite mode"))
+                    .on_click(|_, _, _| crate::tray::enter_lightweight()),
+            )
             .child(
                 Button::new("manual")
                     .ghost()
@@ -126,14 +133,16 @@ impl VergeApp {
                 Button::new("home-delay")
                     .xsmall()
                     .ghost()
+                    .loading(self.busy(&format!("delay:{target}")))
                     .label(self.say("延迟测试", "Delay check"))
                     .disabled(!can_delay)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if delay_target.is_empty() || this.snap.verge.mode.eq_ignore_ascii_case("direct") {
                             return;
                         }
-                        this.testing.insert(delay_target.clone(), true);
-                        this.send(Cmd::DelayOne { name: delay_target.clone() });
+                        let group = this.active_proxy_group();
+                        let url = this.group_test_url(&group);
+                        this.request(format!("delay:{delay_target}"), Cmd::DelayOne { name: delay_target.clone(), url });
                         cx.notify();
                     })),
             )
@@ -173,7 +182,7 @@ impl VergeApp {
                 .child(div().text_sm().text_color(muted(cx)).child(self.say("暂无激活的代理节点", "No active proxy node")))
                 .into_any_element()
         };
-        self.slot(widgets::fill_card_with_action(cx, self.say("当前节点", "Current Node"), actions, body, Some(HOME_PAIR_MIN)))
+        self.slot(widgets::open_card_with_action(cx, self.say("当前节点", "Current Node"), actions, body, Some(HOME_PAIR_MIN)))
     }
 
     fn proxy_picker(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -208,29 +217,23 @@ impl VergeApp {
         };
         let delay = self.delay_of(&now);
         let testing = self.testing(&now);
-        let open = self.mark_text("home-menu");
         let empty = self.say("暂无激活的代理节点", "No active proxy node").to_string();
         let name = if now.is_empty() { empty.clone() } else { now.clone() };
         let kind = node.as_ref().map(|item| item.kind.clone()).unwrap_or_default();
         let udp = node.as_ref().is_some_and(|item| item.udp);
-        let group_names: Vec<String> = groups.iter().map(|group| group.name.clone()).collect();
-        let node_options = if direct {
+        let group_options: Vec<HomeMenuOption> = groups.iter().map(|group| HomeMenuOption { name: group.name.clone(), delay: None, pinned: false }).collect();
+        let node_options: Vec<HomeMenuOption> = if direct {
             Vec::new()
         } else {
             group.as_ref().map(|group| {
                 self.sort_nodes(&group.nodes).into_iter().map(|item| {
                     let delay = self.delay_of(&item.name);
-                    HomeMenuOption { name: item.name, delay }
+                    HomeMenuOption { name: item.name.clone(), delay, pinned: group.fixed == item.name && !group.fixed.is_empty() }
                 }).collect()
             }).unwrap_or_default()
         };
-        cx.default_global::<HomePickState>().menu = if !direct && !global && open == "group" {
-            Some(HomeMenu { kind: "group".into(), group: String::new(), current: selected.clone(), options: group_names.into_iter().map(|name| HomeMenuOption { name, delay: None }).collect() })
-        } else if !direct && open == "node" {
-            Some(HomeMenu { kind: "node".into(), group: selected.clone(), current: now.clone(), options: node_options })
-        } else {
-            None
-        };
+        let group_current = selected.clone();
+        let node_current = now.clone();
         let has_now = !now.is_empty();
         let group_value = if selected.is_empty() { empty.clone() } else { selected };
         let node_value = if has_now { now } else { empty };
@@ -267,7 +270,9 @@ impl VergeApp {
                     )
                     .when(has_now && !direct, |this| {
                         this.child(
-                            div()
+                            h_flex()
+                                .gap_1()
+                                .items_center()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(4.))
@@ -275,20 +280,39 @@ impl VergeApp {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(delay_color(delay))
+                                .when(testing, |this| this.child(widgets::spin()))
                                 .child(self.delay_label(delay, testing)),
                         )
                     }),
             )
-            .child(self.pick_field(self.say("代理组", "Group"), &group_value, "group", direct || global, cx))
-            .child(self.pick_field(self.say("节点", "Proxy"), &node_value, "node", direct, cx))
+            .child(self.pick_field(self.say("代理组", "Group"), &group_value, "group", direct || global, group_options, &group_current, "", cx))
+            .child(self.pick_field(self.say("节点", "Proxy"), &node_value, "node", direct, node_options, &node_current, &group_current, cx))
             .into_any_element()
     }
 
-    fn pick_field(&mut self, label: &str, value: &str, menu: &str, disabled: bool, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let open = self.mark_text("home-menu") == menu;
+    fn pick_field(
+        &mut self,
+        label: &str,
+        value: &str,
+        menu: &str,
+        disabled: bool,
+        options: Vec<HomeMenuOption>,
+        current: &str,
+        group: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let open = !disabled && self.mark_text("home-menu") == menu;
         let menu_key = menu.to_string();
         let bounds_key = menu_key.clone();
-        h_flex()
+        let width = cx
+            .try_global::<HomePickState>()
+            .and_then(|state| state.bounds.get(menu).copied())
+            .map(|bounds| bounds.size.width)
+            .filter(|width| *width > px(80.) && *width < px(640.))
+            .unwrap_or(px(260.));
+        let trigger = h_flex()
+            .id(SharedString::from(format!("home-field-{menu}")))
+            .relative()
             .w_full()
             .h(px(36.))
             .px(px(8.))
@@ -306,12 +330,130 @@ impl VergeApp {
                 cx.default_global::<HomePickState>().bounds.insert(bounds_key, bounds);
             })
             .when(!disabled, |this| {
-                this.on_mouse_down(MouseButton::Left, cx.listener(move |app, _, _, cx| {
+                let menu_key = menu_key.clone();
+                this.on_click(cx.listener(move |app, _, _, cx| {
                     let next = if app.mark_text("home-menu") == menu_key { "" } else { menu_key.as_str() };
                     app.set_mark("home-menu", next);
                     cx.notify();
                 }))
+            });
+        let popup_id: &'static str = if menu == "group" { "home-pick-group" } else { "home-pick-node" };
+        let mut popup = Popup::new(popup_id, trigger).relative().w_full().anchor(Anchor::TopLeft).offset(px(4.));
+        if open {
+            popup = popup.content(self.proxy_menu(menu, group, current, &options, width, cx));
+        }
+        popup.into_any_element()
+    }
+
+    fn proxy_menu(
+        &mut self,
+        menu: &str,
+        group: &str,
+        current: &str,
+        options: &[HomeMenuOption],
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let menu_key = menu.to_string();
+        let rows: Vec<gpui_kit::AnyElement> = options.iter().map(|option| {
+            let picked = option.name == current;
+            let choice = option.name.clone();
+            let group_name = group.to_string();
+            let kind = menu.to_string();
+            let delay = option.delay;
+            let pinned = option.pinned;
+            let testing = self.testing(&option.name);
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .h(px(34.))
+                .px(px(8.))
+                .items_center()
+                .gap_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .bg(if picked { accent(cx).opacity(0.16) } else { card_bg(cx) })
+                .when(kind == "node" && self.busy(&format!("select:{group_name}:{choice}")), |this| this.child(widgets::spin()))
+                .child(div().flex_1().min_w(px(0.)).text_sm().text_ellipsis().text_color(ink(cx)).child(option.name.clone()))
+                .when(option.pinned, |row| row.child(div().text_xs().child("📌")))
+                .when(kind == "node", |this| {
+                    this.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(delay_color(delay).opacity(0.12))
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(delay_color(delay))
+                            .when(testing, |this| this.child(widgets::spin()))
+                            .child(self.delay_label(delay, testing)),
+                    )
+                })
+                .on_mouse_down(MouseButton::Left, cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    if kind == "group" {
+                        app.set_mark("home-group", choice.clone());
+                    } else {
+                        if pinned {
+                            app.request(format!("select:{group_name}:{choice}"), Cmd::UnfixProxy { group: group_name.clone() });
+                        } else {
+                            app.request(format!("select:{group_name}:{choice}"), Cmd::SelectProxy { group: group_name.clone(), name: choice.clone() });
+                        }
+                    }
+                    app.set_mark("home-menu", "");
+                    cx.notify();
+                }))
+                .into_any_element()
+        }).collect();
+        let placeholder = self.say("暂无可选项", "Nothing to choose").to_string();
+        let rows_h = options.len() as f32 * 34. + 10.;
+        let menu_h = if options.is_empty() { 36. } else { rows_h.min(280.) };
+        let list = v_flex()
+            .w_full()
+            .p(px(4.))
+            .when(options.is_empty(), |this| {
+                this.child(div().px(px(8.)).py(px(6.)).text_sm().text_color(muted(cx)).child(placeholder))
             })
+            .children(rows);
+        // Height cap stays on the shell. overflow_y_scrollbar copies max height
+        // onto its wrapper and also leaves it on the content, so the list never
+        // exceeds the viewport and there is nothing for the wheel to scroll.
+        v_flex()
+            .id(SharedString::from(format!("home-proxy-shell-{menu}")))
+            .w(width)
+            .h(px(menu_h))
+            .overflow_hidden()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(line(cx))
+            .bg(card_bg(cx))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(move |app, event: &gpui_kit::MouseDownEvent, _, cx| {
+                let inside = cx
+                    .try_global::<HomePickState>()
+                    .and_then(|state| state.bounds.get(&menu_key).copied())
+                    .is_some_and(|bounds| bounds.contains(&event.position));
+                if inside || app.mark_text("home-menu") != menu_key {
+                    return;
+                }
+                app.set_mark("home-menu", "");
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .overflow_y_scrollbar()
+                    .id(SharedString::from(format!("home-proxy-menu-{menu}")))
+                    .child(list),
+            )
             .into_any_element()
     }
 
@@ -319,7 +461,7 @@ impl VergeApp {
         let tab = if self.mark_text("net-tab") == "tun" { "tun" } else { "system" };
         let proxy_on = self.snap.verge.system_proxy;
         let service = self.snap.service_running;
-        let tun_on = self.snap.verge.tun && service;
+        let tun_on = self.snap.core_ok && self.snap.verge.tun;
         let gear = self.mark_text("net-gear");
         let (status, tip) = if tab == "system" {
             if proxy_on {
@@ -338,7 +480,7 @@ impl VergeApp {
                 self.say("TUN 模式需要服务模式，请先安装服务", "TUN Mode Service Required"),
                 self.say("TUN 模式可以接管所有应用流量，适用于特殊不遵循系统代理设置的应用", "TUN Mode Intercept Info"),
             )
-        } else if self.snap.verge.tun {
+        } else if tun_on {
             (
                 self.say("TUN 模式已启用，应用将通过虚拟网卡访问网络", "TUN Mode Enabled"),
                 self.say("TUN 模式可以接管所有应用流量，适用于特殊不遵循系统代理设置的应用", "TUN Mode Intercept Info"),
@@ -481,42 +623,31 @@ impl VergeApp {
                             Button::new("home-uninstall-service")
                                 .xsmall()
                                 .ghost()
+                                .loading(self.busy("service"))
                                 .label(uninstall_label.clone())
                                 .on_click(cx.listener(|app, _, _, cx| {
-                                    app.send(Cmd::UninstallService);
+                                    app.request("service", Cmd::UninstallService);
                                     cx.notify();
                                 })),
                         )
                     })
                     .child(if id_owned == "system" {
-                        Switch::new("home-sysproxy")
-                            .checked(on)
-                            .on_change(cx.listener(|app, on, _, cx| {
-                                if *on && !app.snap.core_ok {
-                                    app.toast(false, app.say(
-                                        "无法开启系统代理：内核尚未运行。请先启动内核（或安装/修复 Clash Verge 服务）后重试。",
-                                        "The system proxy could not be enabled because the core is not running. Start the core (or install/repair the Clash Verge service) and try again.",
-                                    ));
-                                    cx.notify();
-                                    return;
-                                }
-                                app.send(Cmd::SetSystemProxy(*on));
+                        let busy = self.busy("sysproxy");
+                        self.hold("sysproxy", Switch::new("home-sysproxy").checked(on).disabled(busy).on_change(cx.listener(|app, on, _, cx| {
+                                app.request("sysproxy", Cmd::SetSystemProxy(*on));
                                 cx.notify();
-                            }))
-                            .into_any_element()
+                            })))
                     } else {
-                        Switch::new("home-tun")
-                            .checked(on)
-                            .on_change(cx.listener(move |app, on, _, cx| {
+                        let busy = self.busy("tun");
+                        self.hold("tun", Switch::new("home-tun").checked(on).disabled(busy).on_change(cx.listener(move |app, on, _, cx| {
                                 if *on && !service {
                                     app.toast(false, app.say("TUN 模式需要服务模式，请先安装服务", "TUN Mode Service Required"));
                                     cx.notify();
                                     return;
                                 }
-                                app.send(Cmd::SetTun(*on));
+                                app.request("tun", Cmd::SetTun(*on));
                                 cx.notify();
-                            }))
-                            .into_any_element()
+                            })))
                     }),
             )
             .into_any_element()
@@ -531,54 +662,69 @@ impl VergeApp {
                 .child(Input::new(&self.host_input).small())
                 .child(widgets::setting_row(
                     self.say("使用 PAC 模式", "Use PAC Mode"),
-                    Switch::new("home-pac").checked(verge.proxy_auto_config).on_change(cx.listener(|app, on, _, cx| {
-                        app.send(Cmd::PatchVergeBool { key: "proxy_auto_config".into(), on: *on });
+                    self.hold("pac", Switch::new("home-pac").checked(verge.proxy_auto_config).disabled(self.busy("pac")).on_change(cx.listener(|app, on, _, cx| {
+                        app.request("pac", Cmd::PatchVergeBool { key: "proxy_auto_config".into(), on: *on });
                         cx.notify();
-                    })),
+                    }))),
                     cx,
                 ))
                 .child(widgets::setting_row(
                     self.say("系统代理守卫", "Proxy Guard"),
-                    Switch::new("home-proxy-guard").checked(verge.enable_proxy_guard).on_change(cx.listener(|app, on, _, cx| {
-                        app.send(Cmd::PatchVergeBool { key: "enable_proxy_guard".into(), on: *on });
+                    self.hold("proxy-guard", Switch::new("home-proxy-guard").checked(verge.enable_proxy_guard).disabled(self.busy("proxy-guard")).on_change(cx.listener(|app, on, _, cx| {
+                        app.request("proxy-guard", Cmd::PatchVergeBool { key: "enable_proxy_guard".into(), on: *on });
                         cx.notify();
-                    })),
+                    }))),
                     cx,
                 ))
                 .child(div().text_xs().text_color(muted(cx)).child(self.say("代理守卫间隔", "Guard Duration")))
                 .child(self.guard_choices(verge.proxy_guard_duration, cx))
                 .child(widgets::setting_row(
                     self.say("始终使用默认绕过", "Always use Default Bypass"),
-                    Switch::new("home-default-bypass").checked(verge.use_default_bypass).on_change(cx.listener(|app, on, _, cx| {
-                        app.send(Cmd::PatchVergeBool { key: "use_default_bypass".into(), on: *on });
+                    self.hold("default-bypass", Switch::new("home-default-bypass").checked(verge.use_default_bypass).disabled(self.busy("default-bypass")).on_change(cx.listener(|app, on, _, cx| {
+                        app.request("default-bypass", Cmd::PatchVergeBool { key: "use_default_bypass".into(), on: *on });
                         cx.notify();
-                    })),
+                    }))),
                     cx,
                 ))
                 .child(widgets::setting_row(
                     self.say("验证代理绕过格式", "Validate Proxy Bypass Format"),
-                    Switch::new("home-bypass-check").checked(verge.enable_bypass_check).on_change(cx.listener(|app, on, _, cx| {
-                        app.send(Cmd::PatchVergeBool { key: "enable_bypass_check".into(), on: *on });
+                    self.hold("bypass-check", Switch::new("home-bypass-check").checked(verge.enable_bypass_check).disabled(self.busy("bypass-check")).on_change(cx.listener(|app, on, _, cx| {
+                        app.request("bypass-check", Cmd::PatchVergeBool { key: "enable_bypass_check".into(), on: *on });
                         cx.notify();
-                    })),
+                    }))),
                     cx,
                 ))
                 .when(!verge.use_default_bypass, |this| {
                     this.child(div().text_xs().text_color(muted(cx)).child(self.say("当前绕过：", "Bypass: ")))
                         .child(Input::new(&self.bypass_input).small())
                 })
+                .child(div().text_xs().text_color(muted(cx)).child(self.say("当前系统代理", "Current system proxy")))
+                .child(kv(cx, self.say("开启状态：", "Enabled:"), if self.snap.os_proxy_on { self.say("已开启", "On").to_string() } else { self.say("已关闭", "Off").to_string() }))
+                .child(kv(cx, self.say("服务地址：", "Server:"), if self.snap.os_proxy_server.is_empty() { "-".into() } else { self.snap.os_proxy_server.clone() }))
+                .child(kv(cx, self.say("PAC 地址：", "PAC URL:"), if self.snap.os_proxy_pac.is_empty() { "-".into() } else { self.snap.os_proxy_pac.clone() }))
+                .child(Button::new("edit-pac").xsmall().ghost().label(self.say("编辑 PAC", "Edit PAC")).on_click(cx.listener(|app, _, _, cx| {
+                    app.viewer_title = app.say("PAC 脚本", "PAC script").to_string();
+                    app.viewer_uid = Some("__pac__".into());
+                    app.viewer_cache = crate::bridge::pac_source(&app.snap.verge.pac_file_content);
+                    app.viewer_open = true;
+                    app.viewer_body = None;
+                    app.set_mark("profile-editor", "");
+                    app.marks.remove("editor-ready");
+                    cx.notify();
+                })))
                 .child(
                     h_flex().w_full().justify_end().child(
                         Button::new("save-proxy-gear")
                             .small()
                             .primary()
+                            .loading(self.busy("proxy-host") || self.busy("bypass"))
                             .label(self.say("保存", "Save"))
                             .on_click(cx.listener(|app, _, _, cx| {
                                 let host = app.host_input.read(cx).value().to_string();
-                                app.send(Cmd::PatchVergeText { key: "proxy_host".into(), value: host });
+                                app.request("proxy-host", Cmd::PatchVergeText { key: "proxy_host".into(), value: host });
                                 if !app.snap.verge.use_default_bypass {
                                     let bypass = app.bypass_input.read(cx).value().to_string();
-                                    app.send(Cmd::SetBypass(bypass));
+                                    app.request("bypass", Cmd::SetBypass(bypass));
                                 }
                                 app.set_mark("net-gear", "");
                                 cx.notify();
@@ -588,41 +734,163 @@ impl VergeApp {
                 .into_any_element()
         } else {
             let running = self.snap.service_running;
+            let tun = self.snap.verge.tun_detail.clone();
             v_flex()
                 .gap_2()
                 .child(div().text_sm().text_color(muted(cx)).child(if !running {
-                    self.say("TUN 模式需要服务模式，请先安装服务", "TUN Mode Service Required")
+                    self.say("虚拟网卡需要先安装服务", "Install the service before using TUN")
                 } else if self.snap.verge.tun {
-                    self.say("TUN 模式已启用，应用将通过虚拟网卡访问网络", "TUN Mode Enabled")
+                    self.say("虚拟网卡已开启", "TUN is on")
                 } else {
-                    self.say("TUN 模式已关闭，适用于特殊应用", "TUN Mode Disabled")
+                    self.say("虚拟网卡已关闭", "TUN is off")
                 }))
-                .child(
-                    h_flex().gap_2().justify_end().when(!running, |this| {
-                        this.child(
-                            Button::new("home-install-service")
-                                .small()
-                                .primary()
-                                .label(self.say("安装服务", "Install Service"))
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.send(Cmd::InstallService);
-                                    cx.notify();
-                                })),
-                        )
-                    }).child(
-                        Button::new("home-net-settings")
-                            .small()
-                            .ghost()
-                            .label(self.say("设置", "Settings"))
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.page = Page::Settings;
-                                app.set_mark("net-gear", "");
+                .child(div().text_xs().text_color(muted(cx)).child(self.say("TUN 模式堆栈", "TUN stack")))
+                .child(self.tun_choices(&tun.stack, cx))
+                .child(div().text_xs().text_color(muted(cx)).child(self.say("虚拟网卡名称", "Device name")))
+                .child(Input::new(&self.tun_device).small())
+                .child(widgets::setting_row(self.say("自动设置全局路由", "Auto route"), Switch::new("tun-route").checked(self.tun_flag("route", tun.auto_route)).on_change(cx.listener(|this, on, _, cx| {
+                    this.set_mark("tun-route", if *on { "1" } else { "0" });
+                    if !*on {
+                        this.set_mark("tun-redirect", "0");
+                    }
+                    cx.notify();
+                })), cx))
+                .child(self.tun_redirect_row(&tun, cx))
+                .child(widgets::setting_row(self.say("严格路由", "Strict route"), Switch::new("tun-strict").checked(self.tun_flag("strict", tun.strict_route)).on_change(cx.listener(|this, on, _, cx| {
+                    this.set_mark("tun-strict", if *on { "1" } else { "0" });
+                    cx.notify();
+                })), cx))
+                .child(widgets::setting_row(self.say("自动选择流量出口接口", "Auto detect interface"), Switch::new("tun-detect").checked(self.tun_flag("detect", tun.auto_detect)).on_change(cx.listener(|this, on, _, cx| {
+                    this.set_mark("tun-detect", if *on { "1" } else { "0" });
+                    cx.notify();
+                })), cx))
+                .child(div().text_xs().text_color(muted(cx)).child(self.say("DNS 劫持", "DNS hijack")))
+                .child(Input::new(&self.tun_dns).small())
+                .child(div().text_xs().text_color(muted(cx)).child(self.say("最大传输单元", "MTU")))
+                .child(self.tun_mtu(tun.mtu, cx))
+                .child(div().text_xs().text_color(muted(cx)).child(self.say("排除自定义网段", "Excluded routes")))
+                .child(Input::new(&self.tun_exclude).small())
+                .child(div().text_xs().text_color(muted(cx)).child(self.tun_exclude_hint(cx)))
+                .child(h_flex().gap_2().justify_end().when(!running, |this| {
+                    this.child(Button::new("home-install-service").small().primary().loading(self.busy("service")).label(self.say("安装服务", "Install Service")).on_click(cx.listener(|app, _, _, cx| {
+                        app.request("service", Cmd::InstallService);
+                        cx.notify();
+                    })))
+                }).child(Button::new("save-tun").small().primary().loading(self.busy("tun-save")).label(self.say("保存", "Save")).on_click(cx.listener(|app, _, window, cx| {
+                    let auto_route = app.tun_flag("route", app.snap.verge.tun_detail.auto_route);
+                    let exclude = app.tun_exclude.read(cx).value().trim().to_string();
+                    if auto_route && !valid_cidrs(&exclude) {
+                        app.toast(false, app.say("请输入有效的 CIDR 网段", "Enter valid CIDR ranges"));
+                        cx.notify();
+                        return;
+                    }
+                    let mtu_text = app.tun_mtu_input.read(cx).value().trim().to_string();
+                    let mtu = if mtu_text.is_empty() {
+                        app.snap.verge.tun_detail.mtu
+                    } else {
+                        match mtu_text.parse::<u64>() {
+                            Ok(value) if (576..=65535).contains(&value) => value,
+                            _ => {
+                                app.toast(false, app.say("请输入有效的最大传输单元", "Enter a valid MTU"));
                                 cx.notify();
-                            })),
-                    ),
-                )
+                                return;
+                            }
+                        }
+                    };
+                    let detail = TunView {
+                        stack: { let stack = app.mark_text("tun-stack"); if stack.is_empty() { app.snap.verge.tun_detail.stack.clone() } else { stack } },
+                        device: app.tun_device.read(cx).value().trim().to_string(),
+                        auto_route,
+                        auto_redirect: cfg!(target_os = "linux") && auto_route && app.tun_flag("redirect", app.snap.verge.tun_detail.auto_redirect),
+                        auto_detect: app.tun_flag("detect", app.snap.verge.tun_detail.auto_detect),
+                        strict_route: app.tun_flag("strict", app.snap.verge.tun_detail.strict_route),
+                        dns_hijack: app.tun_dns.read(cx).value().trim().to_string(),
+                        route_exclude: exclude,
+                        mtu,
+                    };
+                    let _ = window;
+                    app.request("tun-save", Cmd::SaveTun(detail));
+                    app.set_mark("net-gear", "");
+                    cx.notify();
+                }))))
                 .into_any_element()
         }
+    }
+
+    fn tun_redirect_row(&mut self, tun: &TunView, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        if !cfg!(target_os = "linux") {
+            return div().into_any_element();
+        }
+        let enabled = self.tun_flag("route", tun.auto_route);
+        v_flex()
+            .gap_1()
+            .child(widgets::setting_row(
+                self.say("自动重定向", "Auto redirect"),
+                Switch::new("tun-redirect")
+                    .checked(enabled && self.tun_flag("redirect", tun.auto_redirect))
+                    .disabled(!enabled)
+                    .on_change(cx.listener(|this, on, _, cx| {
+                        if this.tun_flag("route", this.snap.verge.tun_detail.auto_route) {
+                            this.set_mark("tun-redirect", if *on { "1" } else { "0" });
+                        }
+                        cx.notify();
+                    })),
+                cx,
+            ))
+            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say(
+                "自动配置 nftables/iptables 的 TCP 重定向",
+                "Configure nftables or iptables TCP redirect automatically",
+            )))
+            .into_any_element()
+    }
+
+    fn tun_exclude_hint(&self, cx: &mut Context<Self>) -> String {
+        let exclude = self.tun_exclude.read(cx).value();
+        let auto_route = self.tun_flag("route", self.snap.verge.tun_detail.auto_route);
+        if auto_route && !valid_cidrs(&exclude) {
+            self.say("请输入有效的 CIDR 网段", "Enter valid CIDR ranges").to_string()
+        } else {
+            self.say("仅支持 IPv4/IPv6 CIDR，例如 192.168.0.0/16 或 fd00::/8", "IPv4 or IPv6 CIDR, such as 192.168.0.0/16 or fd00::/8").to_string()
+        }
+    }
+
+    fn tun_flag(&self, key: &str, fallback: bool) -> bool {
+        match self.mark_text(&format!("tun-{key}")).as_str() {
+            "1" => true,
+            "0" => false,
+            _ => fallback,
+        }
+    }
+
+    fn tun_choices(&mut self, current: &str, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let current = if self.mark_text("tun-stack").is_empty() { current.to_string() } else { self.mark_text("tun-stack") };
+        let items = [("system", "System"), ("gvisor", "gVisor"), ("mixed", "Mixed"), ("mips", "Mips")];
+        h_flex().gap_1().flex_wrap().children(items.into_iter().map(|(stack, label)| {
+            let selected = current.eq_ignore_ascii_case(stack);
+            let stack_owned = stack.to_string();
+            let mut button = Button::new(SharedString::from(format!("tun-stack-{stack}"))).xsmall().label(label);
+            button = if selected { button.primary() } else { button.ghost() };
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                this.set_mark("tun-stack", stack_owned.clone());
+                cx.notify();
+            }))
+        })).into_any_element()
+    }
+
+    fn tun_mtu(&mut self, current: u64, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let typed = self.tun_mtu_input.read(cx).value().trim().parse::<u64>().unwrap_or(current);
+        h_flex().gap_1().flex_wrap().items_center()
+            .child(div().w(px(120.)).child(Input::new(&self.tun_mtu_input).small()))
+            .children([1500u64, 1400, 9000].into_iter().map(|mtu| {
+                let selected = typed == mtu;
+                let mut button = Button::new(SharedString::from(format!("tun-mtu-{mtu}"))).xsmall().label(mtu.to_string());
+                button = if selected { button.primary() } else { button.ghost() };
+                button.on_click(cx.listener(move |this, _, window, cx| {
+                    set_home_input(&this.tun_mtu_input, &mtu.to_string(), window, cx);
+                    cx.notify();
+                }))
+            }))
+            .into_any_element()
     }
 
     fn guard_choices(&mut self, current: u64, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -636,10 +904,10 @@ impl VergeApp {
             .flex_wrap()
             .children(items.into_iter().map(|(id, label, value)| {
                 let selected = current as i64 == value;
-                let mut button = Button::new(id).xsmall().label(label);
+                let mut button = Button::new(id).xsmall().loading(self.busy(&format!("guard:{value}"))).label(label);
                 button = if selected { button.primary() } else { button.ghost() };
                 button.on_click(cx.listener(move |this, _, _, cx| {
-                    this.send(Cmd::PatchVergeNumber { key: "proxy_guard_duration".into(), value });
+                    this.request(format!("guard:{value}"), Cmd::PatchVergeNumber { key: "proxy_guard_duration".into(), value });
                     cx.notify();
                 }))
             }))
@@ -769,10 +1037,11 @@ impl VergeApp {
             .cursor_pointer()
             .bg(if selected { accent(cx) } else { rgb(0x000000).opacity(0.0).into() })
             .text_color(fg)
-            .child(Icon::new(icon).small())
+            .when(self.busy(&format!("mode:{mode}")), |this| this.child(widgets::spin()))
+            .when(!self.busy(&format!("mode:{mode}")), |this| this.child(Icon::new(icon).small()))
             .child(div().text_sm().font_semibold().child(label.to_string()))
             .on_mouse_down(MouseButton::Left, cx.listener(move |app, _, _, cx| {
-                app.send(Cmd::SetMode(mode_name.clone()));
+                app.request(format!("mode:{mode_name}"), Cmd::SetMode(mode_name.clone()));
                 cx.notify();
             }))
             .into_any_element()
@@ -826,13 +1095,16 @@ impl VergeApp {
                 .when(updated.is_some(), |this| {
                     let uid = uid.clone();
                     this.child(
-                        div()
+                        h_flex()
+                            .gap_1()
+                            .items_center()
                             .text_xs()
                             .text_color(muted(cx))
                             .cursor_pointer()
+                            .when(self.busy(&format!("profile:{uid}")), |this| this.child(widgets::spin()))
                             .child(format!("{update_label}: {}", stamp(updated)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |app, _, _, cx| {
-                                app.send(Cmd::UpdateProfile(uid.clone()));
+                                app.request(format!("profile:{uid}"), Cmd::UpdateProfile { uid: uid.clone(), via: "saved".into() });
                                 cx.notify();
                             })),
                     )
@@ -870,7 +1142,7 @@ impl VergeApp {
             "5" => 5,
             _ => 10,
         };
-        let history: Vec<(u64, u64)> = self.history.iter().copied().collect();
+        let history = self.graph_history();
         let samples = widgets::traffic_window(&history, minutes);
         let (up_n, up_u) = widgets::speed_parts(self.traffic_up);
         let (down_n, down_u) = widgets::speed_parts(self.traffic_down);
@@ -885,7 +1157,8 @@ impl VergeApp {
         };
         let upload_name = self.say("上传", "Upload").to_string();
         let download_name = self.say("下载", "Download").to_string();
-        let style_name = self.say("线性", "Linear").to_string();
+        let smooth = self.mark_text("traffic-style") != "line";
+        let style_name = if smooth { self.say("平滑", "Smooth") } else { self.say("线性", "Linear") }.to_string();
         let body = v_flex()
             .gap_2()
             .when(self.snap.verge.traffic_graph, |this| {
@@ -898,7 +1171,13 @@ impl VergeApp {
                         .border_1()
                         .border_color(line(cx))
                         .overflow_hidden()
-                        .child(widgets::traffic_plot("home", &samples, 130.0, false, "", ""))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| {
+                            let next = if app.mark_text("traffic-style") == "line" { "" } else { "line" };
+                            app.set_mark("traffic-style", next);
+                            cx.notify();
+                        }))
+                        .child(widgets::traffic_plot("home", &samples, 130.0, false, "", "", smooth))
                         .child(
                             div()
                                 .absolute()
@@ -914,6 +1193,7 @@ impl VergeApp {
                                 .text_color(muted(cx))
                                 .child(range_label)
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |app, _, _, cx| {
+                                    cx.stop_propagation();
                                     app.set_mark("traffic-minutes", next_mark);
                                     cx.notify();
                                 })),
@@ -933,7 +1213,14 @@ impl VergeApp {
                                 .right(px(8.))
                                 .text_xs()
                                 .text_color(muted(cx))
-                                .child(style_name),
+                                .cursor_pointer()
+                                .child(style_name)
+                                .on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let next = if app.mark_text("traffic-style") == "line" { "" } else { "line" };
+                                    app.set_mark("traffic-style", next);
+                                    cx.notify();
+                                })),
                         ),
                 )
             })
@@ -955,38 +1242,41 @@ impl VergeApp {
     }
 
     fn test_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sites = [
-            ("Apple", "https://www.apple.com"),
-            ("GitHub", "https://www.github.com"),
-            ("Google", "https://www.google.com"),
-            ("YouTube", "https://www.youtube.com"),
-        ];
-        let action = Button::new("home-test-all")
-            .xsmall()
-            .ghost()
-            .label(self.say("测试全部", "Test All"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                for (name, url) in [
-                    ("Apple", "https://www.apple.com"),
-                    ("GitHub", "https://www.github.com"),
-                    ("Google", "https://www.google.com"),
-                    ("YouTube", "https://www.youtube.com"),
-                ] {
-                    this.send(Cmd::TestSite { name: name.into(), url: url.into() });
+        let sites = self.website_tests();
+        let editing = self.marked("test-edit");
+        let action = h_flex().gap_1()
+            .child(Button::new("home-test-edit").xsmall().ghost().label(if editing { self.say("完成", "Done") } else { self.say("编辑", "Edit") }).on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_mark("test-edit");
+                cx.notify();
+            })))
+            .child(Button::new("home-test-all").xsmall().ghost().loading(self.busy_prefix("site:")).label(self.say("测试全部", "Test All")).on_click(cx.listener(|this, _, _, cx| {
+                for site in this.website_tests() {
+                    this.request(format!("site:{}", site.name), Cmd::TestSite { name: site.name, url: site.url });
                 }
                 cx.notify();
-            }));
+            })));
         let test_label = self.say("测试", "Test").to_string();
-        let body = div().w_full().flex().flex_row().flex_wrap().gap_2().children(sites.into_iter().map(|(name, url)| {
-            let name_owned = name.to_string();
-            let url_owned = url.to_string();
-            let again_name = name_owned.clone();
-            let again_url = url_owned.clone();
-            let result = self.sites.get(name).cloned();
+        let mut body = v_flex().w_full().min_h(px(0.)).gap_2().child(div().w_full().max_h(px(280.)).overflow_y_scrollbar().id("home-site-tests").child(div().w_full().flex().flex_row().flex_wrap().gap_2().children(sites.iter().map(|site| {
+            let name = site.name.clone();
+            let url = site.url.clone();
+            let icon = site.icon.clone();
+            let uid = site.uid.clone();
+            let again_name = name.clone();
+            let again_url = url.clone();
+            let remove_uid = uid.clone();
+            let edit_uid = uid.clone();
+            let edit_name = name.clone();
+            let edit_url = url.clone();
+            let edit_icon = icon.clone();
+            let result = self.sites.get(&name).cloned();
+            let site_busy = self.busy(&format!("site:{name}"));
             let test_label = test_label.clone();
             v_flex()
                 .w(px(92.))
+                .max_w(px(92.))
+                .min_w(px(0.))
                 .min_h(px(74.))
+                .overflow_hidden()
                 .items_center()
                 .justify_center()
                 .gap_1()
@@ -996,32 +1286,94 @@ impl VergeApp {
                 .bg(card_bg(cx))
                 .border_1()
                 .border_color(line(cx))
-                .child(div().text_xs().font_semibold().text_ellipsis().child(name_owned.clone()))
-                .child(if let Some(text) = result {
-                    div()
-                        .text_xs()
-                        .text_color(accent(cx))
-                        .cursor_pointer()
-                        .child(text)
+                .children(test_icon_view(&icon, cx))
+                .child(div().text_xs().font_semibold().text_ellipsis().child(name.clone()))
+                .child(if site_busy {
+                    widgets::spin()
+                } else if let Some(text) = result {
+                    div().text_xs().text_color(accent(cx)).cursor_pointer().child(text)
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                            this.send(Cmd::TestSite { name: again_name.clone(), url: again_url.clone() });
+                            this.request(format!("site:{again_name}"), Cmd::TestSite { name: again_name.clone(), url: again_url.clone() });
                             cx.notify();
-                        }))
-                        .into_any_element()
+                        })).into_any_element()
                 } else {
-                    Button::new(SharedString::from(format!("site-{name}")))
-                        .xsmall()
-                        .ghost()
-                        .label(test_label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.send(Cmd::TestSite { name: name_owned.clone(), url: url_owned.clone() });
-                            cx.notify();
-                        }))
-                        .into_any_element()
+                    Button::new(SharedString::from(format!("site-{name}"))).xsmall().ghost().label(test_label).on_click(cx.listener(move |this, _, _, cx| {
+                        this.request(format!("site:{name}"), Cmd::TestSite { name: name.clone(), url: url.clone() });
+                        cx.notify();
+                    })).into_any_element()
                 })
-                .into_any_element()
-        }));
+                .when(editing, |this| this.child(h_flex().gap_1()
+                    .child(Button::new(SharedString::from(format!("site-edit-{edit_uid}"))).xsmall().ghost().label(self.say("编辑", "Edit")).on_click(cx.listener(move |this, _, window, cx| {
+                        set_home_input(&this.test_name, &edit_name, window, cx);
+                        set_home_input(&this.test_url, &edit_url, window, cx);
+                        set_home_input(&this.test_icon, &edit_icon, window, cx);
+                        this.set_mark("test-edit-uid", edit_uid.clone());
+                        cx.notify();
+                    })))
+                    .child(Button::new(SharedString::from(format!("site-del-{remove_uid}"))).xsmall().danger().label(self.say("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
+                        let mut tests = this.website_tests();
+                        tests.retain(|item| item.uid != remove_uid);
+                        if this.mark_text("test-edit-uid") == remove_uid {
+                            this.set_mark("test-edit-uid", "");
+                        }
+                        this.request("tests", Cmd::SaveTests(tests));
+                        cx.notify();
+                    })))))
+        }))));
+        if editing {
+            let saving = !self.mark_text("test-edit-uid").is_empty();
+            body = body.child(div().text_xs().text_color(muted(cx)).child(self.say("名称", "Name")))
+                .child(Input::new(&self.test_name).small())
+                .child(div().text_xs().text_color(muted(cx)).child(self.say("图标", "Icon")))
+                .child(Input::new(&self.test_icon).small())
+                .child(div().text_xs().text_color(muted(cx)).child(self.say("测试地址", "URL")))
+                .child(Input::new(&self.test_url).small())
+                .child(Button::new("site-add").xsmall().primary().label(if saving { self.say("保存", "Save") } else { self.say("添加", "Add") }).on_click(cx.listener(|this, _, window, cx| {
+                    let name = this.test_name.read(cx).value().trim().to_string();
+                    let url = this.test_url.read(cx).value().trim().to_string();
+                    let icon = this.test_icon.read(cx).value().trim().to_string();
+                    if name.is_empty() {
+                        this.toast(false, this.say("请输入名称", "Enter a name"));
+                    } else if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        this.toast(false, this.say("请输入测试链接", "Enter a test URL"));
+                    } else {
+                        let editing_uid = this.mark_text("test-edit-uid");
+                        let mut tests = this.website_tests();
+                        if editing_uid.is_empty() {
+                            let uid = format!("{name}-{}", SystemTime::now().duration_since(UNIX_EPOCH).map(|item| item.as_millis()).unwrap_or(0));
+                            tests.push(TestSite { uid, name, url, icon });
+                        } else if let Some(item) = tests.iter_mut().find(|item| item.uid == editing_uid) {
+                            item.name = name;
+                            item.url = url;
+                            item.icon = icon;
+                        } else {
+                            let uid = editing_uid.clone();
+                            tests.push(TestSite { uid, name, url, icon });
+                        }
+                        this.set_mark("test-edit-uid", "");
+                        set_home_input(&this.test_name, "", window, cx);
+                        set_home_input(&this.test_url, "", window, cx);
+                        set_home_input(&this.test_icon, "", window, cx);
+                        this.request("tests", Cmd::SaveTests(tests));
+                    }
+                    cx.notify();
+                })));
+        }
         self.slot(widgets::fill_card_with_action(cx, self.say("网站测试", "Website Tests"), action, body, None))
+    }
+
+    fn website_tests(&self) -> Vec<TestSite> {
+        if self.snap.verge.test_list_set {
+            self.snap.verge.test_list.clone()
+        } else {
+            ["Apple|https://www.apple.com", "GitHub|https://www.github.com", "Google|https://www.google.com", "YouTube|https://www.youtube.com"]
+                .into_iter()
+                .map(|item| {
+                    let (name, url) = item.split_once('|').unwrap_or(("", ""));
+                    TestSite { uid: name.into(), name: name.into(), url: url.into(), icon: String::new() }
+                })
+                .collect()
+        }
     }
 
     fn ip_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1064,10 +1416,11 @@ impl VergeApp {
         let action = Button::new("refresh-ip")
             .ghost()
             .xsmall()
+            .loading(self.busy("ip"))
             .label(self.say("刷新", "Refresh"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.set_mark("ip-at", unix_now().to_string());
-                this.send(Cmd::RefreshIp);
+                this.request("ip", Cmd::RefreshIp);
                 cx.notify();
             }));
         let body = v_flex()
@@ -1110,7 +1463,7 @@ impl VergeApp {
                                 this.set_mark("ip-auto", if *on { "1" } else { "0" });
                                 if *on {
                                     this.set_mark("ip-at", unix_now().to_string());
-                                    this.send(Cmd::RefreshIp);
+                                    this.request("ip", Cmd::RefreshIp);
                                 }
                                 cx.notify();
                             })),
@@ -1127,7 +1480,8 @@ impl VergeApp {
             .child(kv(cx, self.say("内核版本", "Core Version"), if verge.version.is_empty() { "-".into() } else { verge.version }))
             .child(kv(cx, self.say("系统代理地址", "System Proxy Address"), format!("{host}:{}", verge.mixed_port)))
             .child(kv(cx, self.say("混合代理端口", "Mixed Port"), verge.mixed_port.to_string()))
-            .child(kv(cx, self.say("规则数量", "Rules Count"), self.snap.rules.len().to_string()));
+            .child(kv(cx, self.say("规则数量", "Rules Count"), self.snap.rules.len().to_string()))
+            .child(kv(cx, self.say("运行时间", "Uptime"), uptime_text(self.booted)));
         self.tile(cx, self.say("Clash 信息", "Clash Info"), body)
     }
 
@@ -1135,6 +1489,8 @@ impl VergeApp {
         let launch = self.snap.verge.auto_launch;
         let mode = if !self.snap.core_ok {
             self.say("内核未运行", "Core Not Running")
+        } else if self.snap.service_running && is_elevated() {
+            self.say("管理员 + 服务模式", "Admin + Service")
         } else if self.snap.service_running {
             self.say("服务模式", "Service Mode")
         } else {
@@ -1142,10 +1498,10 @@ impl VergeApp {
         };
         let can_install = self.snap.core_ok && !self.snap.service_running;
         let launch_label = if launch { self.say("已启用", "Enabled") } else { self.say("未启用", "Disabled") };
-        let mut launch_button = Button::new("home-autolaunch").xsmall().label(launch_label);
+        let mut launch_button = Button::new("home-autolaunch").xsmall().loading(self.busy("autolaunch")).label(launch_label);
         launch_button = if launch { launch_button.primary() } else { launch_button.ghost() };
         let launch_button = launch_button.on_click(cx.listener(move |app, _, _, cx| {
-            app.send(Cmd::SetAutoLaunch(!launch));
+            app.request("autolaunch", Cmd::SetAutoLaunch(!launch));
             cx.notify();
         }));
         let action = Button::new("goto-settings")
@@ -1177,12 +1533,24 @@ impl VergeApp {
                     .child(div().text_xs().text_color(if can_install { accent(cx) } else { ink(cx) }).child(mode.to_string()))
                     .when(can_install, |this| {
                         this.on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| {
-                            app.send(Cmd::InstallService);
+                            app.request("service", Cmd::InstallService);
                             cx.notify();
                         }))
                     }),
             )
-            .child(kv(cx, self.say("Verge 版本", "Verge Version"), "v2.5.9"));
+            .child(kv(cx, self.say("最后检查更新", "Last Check Update"), self.snap.last_check.clone()))
+            .child(kv(cx, self.say("Verge 版本", "Verge Version"), "v2.5.9"))
+            .when(self.snap.service_installed && !self.snap.core_ok, |this| {
+                this.child(h_flex().gap_2().flex_wrap()
+                    .child(Button::new("home-repair").xsmall().ghost().loading(self.busy("service")).label(self.say("修复服务", "Repair service")).on_click(cx.listener(|app, _, _, cx| {
+                        app.request("service", Cmd::RepairService);
+                        cx.notify();
+                    })))
+                    .child(Button::new("home-sidecar").xsmall().primary().loading(self.busy("service")).label(self.say("继续使用 Sidecar", "Continue with Sidecar")).on_click(cx.listener(|app, _, _, cx| {
+                        app.request("service", Cmd::ContinueSidecar);
+                        cx.notify();
+                    }))))
+            });
         self.slot(widgets::fill_card_with_action(cx, self.say("系统信息", "System Info"), action, body, None))
     }
 
@@ -1325,7 +1693,21 @@ impl VergeApp {
         groups.first().map(|group| group.name.clone()).unwrap_or_default()
     }
 
-    fn current_node_name(&self) -> String {
+    pub(crate) fn active_proxy_group(&self) -> String {
+        if self.snap.verge.mode.eq_ignore_ascii_case("direct") {
+            return String::new();
+        }
+        if self.snap.verge.mode.eq_ignore_ascii_case("global") {
+            return self.snap.groups.iter().find(|group| group.name == "GLOBAL").map(|group| group.name.clone()).unwrap_or_else(|| "GLOBAL".into());
+        }
+        self.preferred_group(&self.selector_groups())
+    }
+
+    pub(crate) fn group_test_url(&self, group: &str) -> String {
+        self.snap.profiles.iter().find(|item| item.current).and_then(|item| item.latency_urls.get(group).cloned()).filter(|url| !url.trim().is_empty()).unwrap_or_else(|| self.snap.verge.latency_url.clone())
+    }
+
+    pub(crate) fn current_node_name(&self) -> String {
         if self.snap.verge.mode.eq_ignore_ascii_case("direct") {
             return String::new();
         }
@@ -1369,129 +1751,22 @@ impl VergeApp {
         let last = self.mark_text("ip-at").parse::<u64>().unwrap_or(0);
         if now.saturating_sub(last) >= 300 {
             self.set_mark("ip-at", now.to_string());
-            self.send(Cmd::RefreshIp);
+            self.request("ip", Cmd::RefreshIp);
         }
-    }
-
-pub(crate) fn home_menu_layer(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
-        if self.page != crate::model::Page::Home {
-            return None;
-        }
-        let (menu, bounds) = {
-            let state = cx.try_global::<HomePickState>()?;
-            let menu = state.menu.clone()?;
-            let bounds = *state.bounds.get(&menu.kind)?;
-            (menu, bounds)
-        };
-        let row_count = menu.options.len().max(1) as f32;
-        let wanted = px((row_count * 34. + 8.).clamp(40., 360.));
-        let space_below = window.viewport_size().height - (bounds.origin.y + bounds.size.height + px(12.));
-        let open_up = space_below < wanted && bounds.origin.y > space_below;
-        let height = if open_up {
-            if bounds.origin.y - px(12.) < wanted { bounds.origin.y - px(12.) } else { wanted }
-        } else if space_below < wanted {
-            if space_below < px(40.) { px(40.) } else { space_below }
-        } else {
-            wanted
-        };
-        let top = if open_up { bounds.origin.y - height - px(4.) } else { bounds.origin.y + bounds.size.height + px(4.) };
-        let rows = menu.options.iter().map(|option| {
-            let picked = option.name == menu.current;
-            let choice = option.name.clone();
-            let group_name = menu.group.clone();
-            let kind = menu.kind.clone();
-            let delay = option.delay;
-            let testing = self.testing(&option.name);
-            h_flex()
-                .w_full()
-                .h(px(34.))
-                .px(px(8.))
-                .items_center()
-                .gap_2()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .bg(if picked { accent(cx).opacity(0.16) } else { card_bg(cx) })
-                .child(div().flex_1().min_w(px(0.)).text_sm().text_ellipsis().text_color(ink(cx)).child(option.name.clone()))
-                .when(kind == "node", |this| {
-                    this.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(delay_color(delay).opacity(0.12))
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(delay_color(delay))
-                            .child(self.delay_label(delay, testing)),
-                    )
-                })
-                .on_mouse_down(MouseButton::Left, cx.listener(move |app, _, _, cx| {
-                    cx.stop_propagation();
-                    if kind == "group" {
-                        app.set_mark("home-group", choice.clone());
-                    } else {
-                        app.send(Cmd::SelectProxy { group: group_name.clone(), name: choice.clone() });
-                    }
-                    app.set_mark("home-menu", "");
-                    cx.notify();
-                }))
-                .into_any_element()
-        });
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| {
-                    app.set_mark("home-menu", "");
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .absolute()
-                        .left(bounds.origin.x)
-                        .top(top)
-                        .w(bounds.size.width)
-                        .h(height)
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(line(cx))
-                        .bg(card_bg(cx))
-                        .shadow_lg()
-                        .p(px(4.))
-                        .occlude()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .overflow_y_scrollbar()
-                        .id("home-proxy-menu")
-                        .children(rows),
-                )
-                .into_any_element(),
-        )
     }
 }
 
-
-
-
-#[derive(Clone, Debug)]
-struct HomeMenu {
-    kind: String,
-    group: String,
-    current: String,
-    options: Vec<HomeMenuOption>,
-}
 
 #[derive(Clone, Debug)]
 struct HomeMenuOption {
     name: String,
     delay: Option<i64>,
+    pinned: bool,
 }
 
 #[derive(Default)]
 struct HomePickState {
     bounds: HashMap<String, Bounds<Pixels>>,
-    menu: Option<HomeMenu>,
 }
 
 impl Global for HomePickState {}
@@ -1606,3 +1881,94 @@ fn stat(icon: IconName, name: &str, number: String, unit: String, color: impl In
                 ),
         )
 }
+
+fn uptime_text(start: SystemTime) -> String {
+    let secs = start.elapsed().map(|item| item.as_secs()).unwrap_or(0);
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+fn is_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn IsUserAnAdmin() -> i32;
+        }
+        unsafe { IsUserAnAdmin() != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn set_home_input(input: &gpui_kit::Entity<gpui_kit::component::input::InputState>, value: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    input.update(cx, |state, cx| state.set_value(value.to_string(), window, cx));
+}
+
+
+fn valid_cidrs(text: &str) -> bool {
+    text.split([',', '\n', ';']).map(str::trim).filter(|item| !item.is_empty()).all(valid_cidr)
+}
+
+fn valid_cidr(text: &str) -> bool {
+    let Some((addr, prefix)) = text.rsplit_once('/') else { return false };
+    let Ok(prefix) = prefix.parse::<u8>() else { return false };
+    if addr.contains(':') {
+        prefix <= 128 && valid_ipv6(addr)
+    } else {
+        prefix <= 32 && valid_ipv4(addr)
+    }
+}
+
+fn valid_ipv4(text: &str) -> bool {
+    let parts: Vec<_> = text.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|part| part.parse::<u8>().is_ok() && !(part.len() > 1 && part.starts_with('0')))
+}
+
+fn valid_ipv6(text: &str) -> bool {
+    if text.matches("::").count() > 1 {
+        return false;
+    }
+    let (left, right) = text.split_once("::").unwrap_or((text, ""));
+    fn groups(side: &str) -> Vec<&str> {
+        side.split(':').filter(|item| !item.is_empty()).collect()
+    }
+    let left = groups(left);
+    let right = groups(right);
+    let count = left.len() + right.len();
+    if text.contains("::") {
+        if count >= 8 { return false; }
+    } else if count != 8 {
+        return false;
+    }
+    left.into_iter().chain(right).all(|group| (1..=4).contains(&group.len()) && group.chars().all(|ch| ch.is_ascii_hexdigit()))
+}
+
+fn test_icon_view(icon: &str, _cx: &mut Context<VergeApp>) -> Option<gpui_kit::AnyElement> {
+    let icon = icon.trim();
+    if icon.is_empty() {
+        return None;
+    }
+    let asset = if icon.to_ascii_lowercase().starts_with("<svg") {
+        crate::bridge::store_inline_svg(icon)
+    } else {
+        crate::bridge::cached_icon_asset(icon)
+    };
+    if let Some(asset) = asset {
+        let picture = if asset.ends_with(".svg") {
+            gpui_kit::svg().path(asset).w(px(20.)).h(px(20.)).into_any_element()
+        } else {
+            gpui_kit::img(asset).w(px(20.)).h(px(20.)).into_any_element()
+        };
+        return Some(div().w(px(20.)).h(px(20.)).overflow_hidden().flex_shrink_0().child(picture).into_any_element());
+    }
+    if icon.starts_with("http://") || icon.starts_with("https://") || icon.starts_with("<") {
+        return None;
+    }
+    if icon.chars().count() > 4 {
+        return None;
+    }
+    Some(div().text_sm().child(icon.to_string()).into_any_element())
+}
+

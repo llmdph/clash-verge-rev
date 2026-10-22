@@ -20,7 +20,7 @@ impl VergeApp {
         let paused = self.marked("log-paused");
         let descending = self.mark_text("log-order") == "desc";
         let filter = self.mark_text("log-filter");
-        let query = self.log_query.to_lowercase();
+        let search = self.text_search("log", &self.log_query);
         let end = if paused {
             self.mark_text("log-freeze-len").parse::<usize>().unwrap_or(self.logs.len()).min(self.logs.len())
         } else {
@@ -31,9 +31,7 @@ impl VergeApp {
             .iter()
             .take(end)
             .filter(|entry| {
-                let text_ok = query.is_empty()
-                    || entry.payload.to_lowercase().contains(&query)
-                    || entry.level.to_lowercase().contains(&query);
+                let text_ok = search.hit(&entry.payload) || search.hit(&entry.level);
                 text_ok && log_visible(&entry.level, &filter)
             })
             .cloned()
@@ -112,6 +110,7 @@ impl VergeApp {
             )
             .when(paused, |this| this.child(div().text_xs().text_color(muted(cx)).child(self.say("已暂停", "Paused"))));
 
+        let tools = self.search_tools("log", cx);
         let filters = h_flex()
             .gap_1()
             .items_center()
@@ -154,14 +153,14 @@ impl VergeApp {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(color)
-                                .child(highlighted(&name, &query, cx)),
+                                .child(highlighted(&name, &self.log_query, cx)),
                         )
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(ink(cx))
                                 .whitespace_normal()
-                                .child(highlighted(&entry.payload, &query, cx)),
+                                .child(highlighted(&entry.payload, &self.log_query, cx)),
                         )
                 }))
                 .into_any_element()
@@ -191,7 +190,8 @@ impl VergeApp {
                     .items_center()
                     .flex_wrap()
                     .child(filters)
-                    .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.log_input).small())),
+                    .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.log_input).small()))
+                    .child(tools),
             ).child(list),
         )
     }

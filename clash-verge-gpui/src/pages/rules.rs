@@ -1,5 +1,3 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use crate::style::*;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
@@ -14,13 +12,13 @@ use crate::widgets::{card_bg, ink, line, muted, page_frame};
 
 impl VergeApp {
     pub(crate) fn rules_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.rule_query.to_lowercase();
+        let search = self.text_search("rule", &self.rule_query);
         let matched = self
             .snap
             .rules
             .iter()
             .enumerate()
-            .filter(|(_, row)| query.is_empty() || row.payload.to_lowercase().contains(&query))
+            .filter(|(_, row)| search.hit(&row.payload) || search.hit(&row.kind) || search.hit(&row.proxy))
             .map(|(index, row)| (index + 1, row.clone()))
             .collect::<Vec<_>>();
         let hidden = matched.len().saturating_sub(300);
@@ -99,7 +97,7 @@ impl VergeApp {
         let body = v_flex()
             .w_full()
             .gap_2()
-            .child(div().w_full().child(Input::new(&self.rule_input).small()))
+            .child(h_flex().w_full().gap_2().items_center().child(div().flex_1().child(Input::new(&self.rule_input).small())).child(self.search_tools("rule", cx)))
             .child(list)
             .when(core_ok && hidden > 0, |this| {
                 this.child(div().text_xs().text_color(muted(cx)).child(self.say(
@@ -157,15 +155,15 @@ impl VergeApp {
                             Button::new("update-all-rule-providers")
                                 .primary()
                                 .small()
+                                .loading(self.busy_prefix("provider:true:"))
                                 .label(self.say("更新全部", "Update All"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let names = this.snap.rule_providers.iter().map(|item| (item.name.clone(), item.updated.clone())).collect::<Vec<_>>();
+                                    let names = this.snap.rule_providers.iter().map(|item| item.name.clone()).collect::<Vec<_>>();
                                     if names.is_empty() {
                                         this.toast(false, this.say("没有可更新的规则集合", "No providers available to update"));
                                     } else {
-                                        for (name, updated) in names {
-                                            this.mark_provider_updating(&name, &updated);
-                                            this.send(Cmd::UpdateProvider { rules: true, name });
+                                        for name in names {
+                                            this.request(format!("provider:true:{name}"), Cmd::UpdateProvider { rules: true, name });
                                         }
                                     }
                                     cx.notify();
@@ -196,8 +194,7 @@ impl VergeApp {
 
     fn rule_provider_row(&mut self, provider: ProviderInfo, english: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let name = provider.name.clone();
-        let updated = provider.updated.clone();
-        let busy = self.provider_busy(&name, &updated);
+        let busy = self.busy(&format!("provider:true:{name}"));
         let when = relative_time(&provider.updated, english);
         let count = provider.count.to_string();
         let vehicle = if provider.vehicle.is_empty() { "—".to_string() } else { provider.vehicle.clone() };
@@ -244,41 +241,15 @@ impl VergeApp {
                 Button::new(SharedString::from(format!("update-rule-{name}")))
                     .xsmall()
                     .ghost()
+                    .loading(busy)
                     .label(if busy { self.say("更新中", "Updating") } else { self.say("更新", "Update") })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.provider_busy(&name, &updated) {
-                            return;
-                        }
-                        this.mark_provider_updating(&name, &updated);
-                        this.send(Cmd::UpdateProvider { rules: true, name: name.clone() });
+                        this.request(format!("provider:true:{name}"), Cmd::UpdateProvider { rules: true, name: name.clone() });
                         cx.notify();
                     })),
             )
     }
 
-    fn mark_provider_updating(&mut self, name: &str, updated: &str) {
-        self.set_mark(format!("rule-updating-{name}"), format!("{}|{updated}", unix_millis()));
-    }
-
-    fn provider_busy(&mut self, name: &str, updated: &str) -> bool {
-        let key = format!("rule-updating-{name}");
-        let stamp = self.mark_text(&key);
-        if stamp.is_empty() {
-            return false;
-        }
-        let mut parts = stamp.splitn(2, '|');
-        let started = parts.next().unwrap_or("0").parse::<u128>().unwrap_or(0);
-        let seen = parts.next().unwrap_or("");
-        if !updated.is_empty() && seen != updated {
-            self.marks.remove(&key);
-            return false;
-        }
-        if unix_millis().saturating_sub(started) > 12_000 {
-            self.marks.remove(&key);
-            return false;
-        }
-        true
-    }
 }
 
 fn chip(text: String, cx: &mut Context<VergeApp>) -> impl IntoElement {
@@ -325,6 +296,3 @@ fn relative_time(raw: &str, english: bool) -> String {
     if english { format!("{days}d ago") } else { format!("{days} 天前") }
 }
 
-fn unix_millis() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_millis()).unwrap_or(0)
-}

@@ -1,5 +1,6 @@
 use crate::style::*;
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::component::chart::LineChart;
 use gpui_kit::{div, px, rgb, AnyElement, App, Hsla, IntoElement, ParentElement, SharedString, Styled};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
@@ -38,12 +39,17 @@ pub fn accent(cx: &App) -> Hsla {
     cx.theme().primary
 }
 
+pub fn spin() -> AnyElement {
+    Spinner::new().xsmall().into_any_element()
+}
+
+
 pub fn card(cx: &App, title: impl Into<SharedString>, body: impl IntoElement) -> AnyElement {
-    card_frame(cx, false, None, title_header(cx, title), body)
+    card_frame(cx, false, None, true, title_header(cx, title), body)
 }
 
 pub fn fill_card(cx: &App, title: impl Into<SharedString>, body: impl IntoElement, min_h: Option<f32>) -> AnyElement {
-    card_frame(cx, true, min_h, title_header(cx, title), body)
+    card_frame(cx, true, min_h, true, title_header(cx, title), body)
 }
 
 pub fn card_with_action(
@@ -52,7 +58,7 @@ pub fn card_with_action(
     action: impl IntoElement,
     body: impl IntoElement,
 ) -> AnyElement {
-    card_frame(cx, false, None, action_header(cx, title, action), body)
+    card_frame(cx, false, None, true, action_header(cx, title, action), body)
 }
 
 pub fn fill_card_with_action(
@@ -62,7 +68,17 @@ pub fn fill_card_with_action(
     body: impl IntoElement,
     min_h: Option<f32>,
 ) -> AnyElement {
-    card_frame(cx, true, min_h, action_header(cx, title, action), body)
+    card_frame(cx, true, min_h, true, action_header(cx, title, action), body)
+}
+
+pub fn open_card_with_action(
+    cx: &App,
+    title: impl Into<SharedString>,
+    action: impl IntoElement,
+    body: impl IntoElement,
+    min_h: Option<f32>,
+) -> AnyElement {
+    card_frame(cx, true, min_h, false, action_header(cx, title, action), body)
 }
 
 fn title_header(cx: &App, title: impl Into<SharedString>) -> impl IntoElement {
@@ -83,6 +99,7 @@ fn card_frame(
     cx: &App,
     fill: bool,
     min_h: Option<f32>,
+    clip: bool,
     header: impl IntoElement,
     body: impl IntoElement,
 ) -> AnyElement {
@@ -97,7 +114,7 @@ fn card_frame(
         .bg(card_bg(cx))
         .border_1()
         .border_color(line(cx))
-        .overflow_hidden()
+        .when(clip, |this| this.overflow_hidden())
         .child(header)
         .child(if fill {
             div().w_full().flex_grow(1.).child(body).into_any_element()
@@ -323,7 +340,7 @@ pub fn spark_window(history: &[(u64, u64)]) -> Vec<(f64, f64)> {
         .collect()
 }
 
-pub fn traffic_plot(prefix: &str, samples: &[(f64, f64)], height: f32, axis: bool, start: &str, end: &str) -> AnyElement {
+pub fn traffic_plot(prefix: &str, samples: &[(f64, f64)], height: f32, axis: bool, start: &str, end: &str, smooth: bool) -> AnyElement {
     let mut samples = samples.to_vec();
     if samples.len() < 2 {
         samples.insert(0, (0.0, 0.0));
@@ -341,7 +358,6 @@ pub fn traffic_plot(prefix: &str, samples: &[(f64, f64)], height: f32, axis: boo
         .x(|(_, _)| String::new())
         .y(|(_, value)| *value)
         .stroke(rgb(0xFF9F0A))
-        .linear()
         .x_axis(axis)
         .y_axis(false)
         .grid(false)
@@ -354,7 +370,6 @@ pub fn traffic_plot(prefix: &str, samples: &[(f64, f64)], height: f32, axis: boo
         .x(move |(index, _)| if *index == 0 { start_down.clone() } else if *index == last { end_down.clone() } else { String::new() })
         .y(|(_, value)| *value)
         .stroke(rgb(0x0A84FF))
-        .linear()
         .x_axis(axis)
         .y_axis(false)
         .grid(axis)
@@ -363,6 +378,8 @@ pub fn traffic_plot(prefix: &str, samples: &[(f64, f64)], height: f32, axis: boo
         .x_tick_count(2)
         .y_domain(0.0_f64, max)
         .y_padding(6.0, 2.0);
+    let up_chart = if smooth { up_chart.natural() } else { up_chart.linear() };
+    let down_chart = if smooth { down_chart.natural() } else { down_chart.linear() };
     let label_gap = if axis { 22.0 } else { 0.0 };
     div()
         .relative()
@@ -371,4 +388,42 @@ pub fn traffic_plot(prefix: &str, samples: &[(f64, f64)], height: f32, axis: boo
         .child(div().absolute().top_0().left_0().right_0().h(px(height)).child(up_chart))
         .child(div().absolute().top_0().left_0().right_0().h(px(height)).child(down_chart))
         .into_any_element()
+}
+
+
+pub struct TextSearch {
+    query: String,
+    lower: String,
+    case_sensitive: bool,
+    regex: Option<regex::Regex>,
+    invalid: bool,
+}
+
+impl TextSearch {
+    pub fn new(query: &str, case_sensitive: bool, whole_word: bool, use_regex: bool) -> Self {
+        let query = query.to_string();
+        if query.is_empty() {
+            return Self { query, lower: String::new(), case_sensitive, regex: None, invalid: false };
+        }
+        if use_regex || whole_word {
+            let pattern = if use_regex { query.clone() } else { format!("(?-u:\\b){}(?-u:\\b)", regex::escape(&query)) };
+            let built = regex::RegexBuilder::new(&pattern).case_insensitive(!case_sensitive).build();
+            return match built {
+                Ok(regex) => Self { lower: query.to_lowercase(), query, case_sensitive, regex: Some(regex), invalid: false },
+                Err(_) => Self { lower: String::new(), query, case_sensitive, regex: None, invalid: true },
+            };
+        }
+        Self { lower: query.to_lowercase(), query, case_sensitive, regex: None, invalid: false }
+    }
+
+    pub fn idle(&self) -> bool { self.query.is_empty() }
+
+    pub fn invalid(&self) -> bool { self.invalid }
+
+    pub fn hit(&self, text: &str) -> bool {
+        if self.invalid { return false; }
+        if self.query.is_empty() { return true; }
+        if let Some(regex) = &self.regex { return regex.is_match(text); }
+        if self.case_sensitive { text.contains(&self.query) } else { text.to_lowercase().contains(&self.lower) }
+    }
 }

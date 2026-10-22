@@ -1,6 +1,6 @@
 use crate::style::*;
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::{
     App, ClickEvent, Context, Entity, FocusHandle, IntoElement, ParentElement, Render, SharedString, Window,
@@ -28,12 +28,17 @@ pub struct VergeApp {
     pub snap: Snapshot,
     pub notice: Option<(bool, String, Instant)>,
     pub delays: HashMap<String, i64>,
-    pub testing: HashMap<String, bool>,
+    pub jobs: HashMap<String, u32>,
+    pub job_extra: HashMap<String, VecDeque<Vec<String>>>,
     pub traffic_up: u64,
     pub traffic_down: u64,
     pub memory: u64,
     pub history: VecDeque<(u64, u64)>,
+    frozen_history: Option<VecDeque<(u64, u64)>>,
+    window_active: bool,
     pub update_url: String,
+    pub update_asset: String,
+    pub update_busy: bool,
     pub logs: VecDeque<LogLine>,
     pub ip: Option<IpInfo>,
     pub sites: HashMap<String, String>,
@@ -57,6 +62,17 @@ pub struct VergeApp {
     pub name_draft: String,
     pub log_input: Entity<InputState>,
     pub name_input: Entity<InputState>,
+    pub desc_input: Entity<InputState>,
+    pub ua_input: Entity<InputState>,
+    pub interval_input: Entity<InputState>,
+    pub timeout_input: Entity<InputState>,
+    pub tun_device: Entity<InputState>,
+    pub tun_dns: Entity<InputState>,
+    pub tun_exclude: Entity<InputState>,
+    pub tun_mtu_input: Entity<InputState>,
+    pub webdav_files: Vec<String>,
+    auto_delay_at: Option<Instant>,
+    window_action: Option<String>,
     pub import_input: Entity<InputState>,
     pub proxy_input: Entity<InputState>,
     pub rule_input: Entity<InputState>,
@@ -79,6 +95,8 @@ pub struct VergeApp {
     pub edit_a: Entity<InputState>,
     pub edit_b: Entity<InputState>,
     pub edit_c: Entity<InputState>,
+    pub edit_find: Entity<InputState>,
+    pub editor_query: String,
     pub editor_primary: Vec<EditorRow>,
     pub editor_extra: Vec<EditorRow>,
     pub editor_removed: Vec<String>,
@@ -88,25 +106,52 @@ pub struct VergeApp {
     pub dns_inputs: HashMap<String, Entity<InputState>>,
     pub dns_enhanced: String,
     pub dns_filter_mode: String,
-    cmd_tx: std::sync::mpsc::Sender<Cmd>,
+    cmd_tx: std::sync::mpsc::Sender<Work>,
     event_rx: std::sync::mpsc::Receiver<Event>,
     pending_seed: Option<Seed>,
     pub marks: HashMap<String, String>,
     pub closed: VecDeque<ConnectionRow>,
     conn_seen: Instant,
     pub nav_menu: bool,
+    pub ifaces: Vec<NetIface>,
+    pub iface_v6: bool,
+    pub group_inputs: HashMap<String, Entity<InputState>>,
+    pub node_inputs: HashMap<String, Entity<InputState>>,
+    pub latency_inputs: HashMap<String, Entity<InputState>>,
+    pub filter_inputs: HashMap<String, Entity<InputState>>,
+    pub proxy_heads: HashMap<String, ProxyHeadState>,
+    pub proxy_head_profile: String,
+    pub test_name: Entity<InputState>,
+    pub test_url: Entity<InputState>,
+    pub test_icon: Entity<InputState>,
+    pub redir_input: Entity<InputState>,
+    pub tproxy_input: Entity<InputState>,
+    pub controller_input: Entity<InputState>,
+    pub secret_input: Entity<InputState>,
+    pub cors_input: Entity<InputState>,
+    pub theme_inputs: HashMap<String, Entity<InputState>>,
+    pub theme_css: Option<Entity<TextareaState>>,
+    pub booted: SystemTime,
 }
 
 impl VergeApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (cmd_tx, event_rx) = bridge::spawn();
-        let _ = cmd_tx.send(Cmd::Refresh);
+        let _ = cmd_tx.send(Work { job: None, cmd: Cmd::Refresh });
         let import_input = cx.new(|cx| InputState::new(window, cx).placeholder("订阅链接或本地文件"));
         let proxy_input = cx.new(|cx| InputState::new(window, cx).placeholder("过滤节点"));
         let rule_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索规则"));
         let conn_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索连接"));
         let log_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索日志"));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
+        let desc_input = cx.new(|cx| InputState::new(window, cx).placeholder("描述"));
+        let ua_input = cx.new(|cx| InputState::new(window, cx).placeholder("User-Agent"));
+        let interval_input = cx.new(|cx| InputState::new(window, cx).placeholder("分钟，留空为不自动更新"));
+        let timeout_input = cx.new(|cx| InputState::new(window, cx).placeholder("秒，默认 20"));
+        let tun_device = cx.new(|cx| InputState::new(window, cx).placeholder("Mihomo"));
+        let tun_dns = cx.new(|cx| InputState::new(window, cx).placeholder("any:53"));
+        let tun_exclude = cx.new(|cx| InputState::new(window, cx).placeholder("192.168.0.0/16"));
+        let tun_mtu_input = cx.new(|cx| InputState::new(window, cx).placeholder("1500"));
         let port_input = cx.new(|cx| InputState::new(window, cx).placeholder("混合端口"));
         let latency_input = cx.new(|cx| InputState::new(window, cx).placeholder("延迟测试链接"));
         let bypass_input = cx.new(|cx| InputState::new(window, cx).placeholder("绕过规则"));
@@ -124,7 +169,22 @@ impl VergeApp {
         let edit_a = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
         let edit_b = cx.new(|cx| InputState::new(window, cx).placeholder("内容"));
         let edit_c = cx.new(|cx| InputState::new(window, cx).placeholder("策略或端口"));
+        let edit_find = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
+        let test_name = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
+        let test_url = cx.new(|cx| InputState::new(window, cx).placeholder("测试地址"));
+        let test_icon = cx.new(|cx| InputState::new(window, cx).placeholder("图标"));
+        let redir_input = cx.new(|cx| InputState::new(window, cx).placeholder("Redir 透明代理端口"));
+        let tproxy_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tproxy 透明代理端口"));
+        let controller_input = cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1:9097"));
+        let secret_input = cx.new(|cx| InputState::new(window, cx).placeholder("访问密钥"));
+        let cors_input = cx.new(|cx| InputState::new(window, cx).placeholder("允许的来源"));
         let hotkey_focus = cx.focus_handle();
+        cx.subscribe_in(&edit_find, window, |this, state, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.editor_query = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        }).detach();
         cx.subscribe_in(&proxy_input, window, |this, state, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.proxy_query = state.read(cx).value().to_string();
@@ -158,7 +218,7 @@ impl VergeApp {
         cx.subscribe_in(&import_input, window, |this, state, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let text = state.read(cx).value().to_string();
-                this.send(Cmd::ImportProfile(text));
+                this.request("profile-import", Cmd::ImportProfile(text));
                 cx.notify();
             }
         }).detach();
@@ -166,24 +226,42 @@ impl VergeApp {
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 if this.update(cx, |this, cx| {
-                    if this.drain() {
+                    let changed = this.drain();
+                    let delay = this.tick_auto_delay();
+                    if changed || delay {
                         cx.notify();
                     }
                 }).is_err() { break; }
             }
         }).detach();
+        let app_entity = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            app_entity.update(cx, |this, _cx| {
+                if this.snap.verge.enable_tray_icon && crate::tray::hide_main() {
+                    false
+                } else {
+                    this.send(Cmd::Quit);
+                    false
+                }
+            }).unwrap_or(true)
+        });
         Self {
             page: Page::Home,
             collapsed: false,
             snap: Snapshot::default(),
             notice: None,
             delays: HashMap::new(),
-            testing: HashMap::new(),
+            jobs: HashMap::new(),
+            job_extra: HashMap::new(),
             traffic_up: 0,
             traffic_down: 0,
             memory: 0,
             history: VecDeque::new(),
+            frozen_history: None,
+            window_active: true,
             update_url: String::new(),
+            update_asset: String::new(),
+            update_busy: false,
             logs: VecDeque::new(),
             ip: None,
             sites: HashMap::new(),
@@ -207,6 +285,17 @@ impl VergeApp {
             name_draft: String::new(),
             log_input,
             name_input,
+            desc_input,
+            ua_input,
+            interval_input,
+            timeout_input,
+            tun_device,
+            tun_dns,
+            tun_exclude,
+            tun_mtu_input,
+            webdav_files: Vec::new(),
+            auto_delay_at: None,
+            window_action: None,
             import_input,
             proxy_input,
             rule_input,
@@ -229,6 +318,8 @@ impl VergeApp {
             edit_a,
             edit_b,
             edit_c,
+            edit_find,
+            editor_query: String::new(),
             editor_primary: Vec::new(),
             editor_extra: Vec::new(),
             editor_removed: Vec::new(),
@@ -245,10 +336,29 @@ impl VergeApp {
             closed: VecDeque::new(),
             conn_seen: Instant::now(),
             nav_menu: false,
+            ifaces: Vec::new(),
+            iface_v6: false,
+            group_inputs: HashMap::new(),
+            node_inputs: HashMap::new(),
+            latency_inputs: HashMap::new(),
+            filter_inputs: HashMap::new(),
+            proxy_heads: HashMap::new(),
+            proxy_head_profile: String::new(),
+            test_name,
+            test_url,
+            test_icon,
+            redir_input,
+            tproxy_input,
+            controller_input,
+            secret_input,
+            cors_input,
+            theme_inputs: HashMap::new(),
+            theme_css: None,
+            booted: SystemTime::now(),
         }
     }
 
-    pub fn send(&self, cmd: Cmd) { let _ = self.cmd_tx.send(cmd); }
+    pub fn send(&self, cmd: Cmd) { let _ = self.cmd_tx.send(Work { job: None, cmd }); }
 
     pub fn en(&self) -> bool { self.snap.verge.english() }
 
@@ -267,6 +377,33 @@ impl VergeApp {
     }
 
     pub fn toast(&mut self, ok: bool, text: impl Into<String>) { self.notice = Some((ok, text.into(), Instant::now())); }
+
+    fn tick_auto_delay(&mut self) -> bool {
+        let verge = &self.snap.verge;
+        if !verge.enable_auto_delay || verge.mode.eq_ignore_ascii_case("direct") {
+            return false;
+        }
+        let minutes = verge.auto_delay_minutes.max(1);
+        let due = match self.auto_delay_at {
+            None => self.conn_seen.elapsed() >= Duration::from_millis(1500),
+            Some(at) => at.elapsed() >= Duration::from_secs(minutes * 60),
+        };
+        if !due {
+            return false;
+        }
+        let node = self.current_node_name();
+        if node.is_empty() || matches!(node.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE") {
+            return false;
+        }
+        if self.busy(&format!("delay:{node}")) {
+            return false;
+        }
+        self.auto_delay_at = Some(Instant::now());
+        let group = self.active_proxy_group();
+        let url = self.group_test_url(&group);
+        self.request(format!("delay:{node}"), Cmd::DelayOne { name: node, url });
+        true
+    }
 
     fn drain(&mut self) -> bool {
         let mut changed = false;
@@ -312,11 +449,24 @@ impl VergeApp {
                 self.snap = snap;
             }
             Event::Notice { ok, text } => self.toast(ok, text),
-            Event::Delay { name, ms } => { self.delays.insert(name.clone(), ms); self.testing.remove(&name); }
+            Event::Delay { name, ms } => {
+                self.release_job(&format!("delay:{name}"));
+                self.delays.insert(name, ms);
+            }
             Event::Delays(map) => {
-                for (name, ms) in map { self.testing.remove(&name); self.delays.insert(name, ms); }
+                for (name, ms) in map {
+                    self.release_job(&format!("delay:{name}"));
+                    self.delays.insert(name, ms);
+                }
+            }
+            Event::Settled { job } => {
+                if let Some(job) = job { self.finish_job(&job); }
             }
             Event::Traffic { up, down } => {
+                let pause = self.snap.verge.pause_traffic_on_blur && !self.window_active;
+                if pause && self.frozen_history.is_none() {
+                    self.frozen_history = Some(self.history.clone());
+                }
                 self.traffic_up = up;
                 self.traffic_down = down;
                 self.history.push_back((up, down));
@@ -324,7 +474,14 @@ impl VergeApp {
                     self.history.pop_front();
                 }
             }
-            Event::UpdateAvailable { url } => self.update_url = url,
+            Event::UpdateAvailable { url, asset } => {
+                self.update_url = url;
+                self.update_asset = asset;
+            }
+            Event::UpdateBusy(on) => self.update_busy = on,
+            Event::DnsPrompt(source) => {
+                if source.is_empty() { self.marks.remove("dns-confirm"); } else { self.marks.insert("dns-confirm".into(), source); }
+            }
             Event::Memory(value) => self.memory = value,
             Event::Log(line) => {
                 self.logs.push_back(line);
@@ -358,10 +515,17 @@ impl VergeApp {
                 self.marks.remove("editor-ready");
             }
             Event::Seed(seed) => self.pending_seed = Some(seed),
+            Event::Webdav(files) => self.webdav_files = files,
+            Event::Window(action) => self.window_action = Some(action),
+            Event::Ifaces(rows) => self.ifaces = rows,
         }
     }
 
     pub fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_active = window.is_window_active();
+        if self.window_active || !self.snap.verge.pause_traffic_on_blur {
+            self.frozen_history = None;
+        }
         self.drain();
         self.sync_theme(cx);
         if let Some(seed) = self.pending_seed.clone() {
@@ -375,9 +539,32 @@ impl VergeApp {
                 set_input(&self.socks_input, &seed.socks, window, cx);
                 set_input(&self.http_input, &seed.http, window, cx);
                 set_input(&self.host_input, &seed.host, window, cx);
+                set_input(&self.redir_input, &seed.redir, window, cx);
+                set_input(&self.tproxy_input, &seed.tproxy, window, cx);
+                set_input(&self.controller_input, &seed.controller, window, cx);
+                set_input(&self.secret_input, &seed.secret, window, cx);
                 self.seeded = true;
             }
             self.pending_seed = None;
+        }
+        if let Some(action) = self.window_action.take() {
+            match action.as_str() {
+                "lite" => crate::tray::enter_lightweight(),
+                "toggle" => crate::tray::toggle_main(),
+                "hide" => { crate::tray::hide_main(); }
+                _ => crate::tray::show_main(),
+            }
+        }
+        if self.mark_text("net-gear") == "tun" && !self.marked("tun-seeded") {
+            let detail = self.snap.verge.tun_detail.clone();
+            set_input(&self.tun_device, &detail.device, window, cx);
+            set_input(&self.tun_dns, &detail.dns_hijack, window, cx);
+            set_input(&self.tun_exclude, &detail.route_exclude, window, cx);
+            set_input(&self.tun_mtu_input, &detail.mtu.to_string(), window, cx);
+            self.set_mark("tun-seeded", "1");
+        }
+        if self.mark_text("net-gear") != "tun" {
+            self.set_mark("tun-seeded", "0");
         }
         if self.viewer_open && self.viewer_body.is_none() {
             let body = self.viewer_cache.clone();
@@ -398,11 +585,84 @@ impl VergeApp {
         if let Some(mode) = mode {
             if Theme::global(cx).mode != mode { Theme::change(mode, None, cx); }
         }
+        if let Some(color) = parse_theme_color(&self.snap.verge.theme.primary_color) {
+            Theme::update(cx, |theme| theme.primary = color);
+        }
+        let font = self.snap.verge.theme.font_family.trim();
+        if !font.is_empty() {
+            let font = font.to_string();
+            Theme::update(cx, |theme| theme.font_family = font.into());
+        }
     }
 
     pub fn delay_of(&self, name: &str) -> Option<i64> { self.delays.get(name).copied().or_else(|| self.snap.groups.iter().flat_map(|group| group.nodes.iter()).find(|node| node.name == name).and_then(|node| node.delay)) }
 
-    pub fn testing(&self, name: &str) -> bool { self.testing.contains_key(name) }
+    pub fn testing(&self, name: &str) -> bool { self.busy(&format!("delay:{name}")) }
+
+    pub fn busy(&self, job: &str) -> bool {
+        self.jobs.get(job).copied().unwrap_or(0) > 0
+    }
+
+    pub fn busy_prefix(&self, prefix: &str) -> bool {
+        self.jobs.iter().any(|(key, count)| *count > 0 && key.starts_with(prefix))
+    }
+
+    pub fn working(&self) -> bool {
+        self.jobs.values().any(|count| *count > 0)
+    }
+
+    fn watch_job(&mut self, job: &str) {
+        *self.jobs.entry(job.to_string()).or_insert(0) += 1;
+    }
+
+    fn release_job(&mut self, job: &str) {
+        let Some(count) = self.jobs.get_mut(job) else { return; };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.jobs.remove(job);
+        }
+    }
+
+    pub fn request(&mut self, job: impl Into<String>, cmd: Cmd) {
+        self.request_with(job, Vec::new(), cmd);
+    }
+
+    pub fn request_with(&mut self, job: impl Into<String>, extra: Vec<String>, cmd: Cmd) {
+        let job = job.into();
+        if self.busy(&job) {
+            return;
+        }
+        self.watch_job(&job);
+        for item in &extra {
+            self.watch_job(item);
+        }
+        if !extra.is_empty() {
+            self.job_extra.entry(job.clone()).or_default().push_back(extra);
+        }
+        let _ = self.cmd_tx.send(Work { job: Some(job), cmd });
+    }
+
+    fn finish_job(&mut self, job: &str) {
+        self.release_job(job);
+        let extra = self.job_extra.get_mut(job).and_then(|queue| queue.pop_front());
+        if let Some(extra) = extra {
+            for item in extra {
+                self.release_job(&item);
+            }
+        }
+        if self.job_extra.get(job).is_some_and(|queue| queue.is_empty()) {
+            self.job_extra.remove(job);
+        }
+    }
+
+    pub fn hold(&self, job: &str, control: impl IntoElement) -> gpui_kit::AnyElement {
+        h_flex()
+            .gap_1()
+            .items_center()
+            .when(self.busy(job), |this| this.child(widgets::spin()))
+            .child(control)
+            .into_any_element()
+    }
 
     pub fn marked(&self, key: &str) -> bool {
         matches!(self.marks.get(key).map(String::as_str), Some("1"))
@@ -448,18 +708,22 @@ impl VergeApp {
         if target != index {
             pages.swap(index, target);
         }
-        let order = pages.into_iter().map(Page::id).collect::<Vec<_>>().join(",");
-        self.set_mark("menu-order", order);
+        let routes = pages.iter().map(|page| page.route().to_string()).collect::<Vec<_>>();
+        self.set_mark("menu-order", routes.join(","));
+        self.send(Cmd::PatchVergeLines { key: "menu_order".into(), lines: routes });
     }
 
     pub fn nav_pages(&self) -> Vec<Page> {
-        let raw = self.mark_text("menu-order");
+        let raw = {
+            let marked = self.mark_text("menu-order");
+            if marked.is_empty() { self.snap.verge.menu_order.join(",") } else { marked }
+        };
         if raw.is_empty() {
             return Page::ALL.to_vec();
         }
         let mut pages = Vec::new();
         for id in raw.split(',') {
-            if let Some(page) = Page::ALL.into_iter().find(|page| page.id() == id) {
+            if let Some(page) = Page::from_nav(id) {
                 if !pages.contains(&page) {
                     pages.push(page);
                 }
@@ -472,6 +736,48 @@ impl VergeApp {
         }
         pages
     }
+
+    pub fn text_search(&self, kind: &str, query: &str) -> crate::widgets::TextSearch {
+        crate::widgets::TextSearch::new(
+            query,
+            self.marked(&format!("{kind}-case")),
+            self.marked(&format!("{kind}-word")),
+            self.marked(&format!("{kind}-regex")),
+        )
+    }
+
+    pub fn search_tools(&mut self, kind: &str, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let query = match kind {
+            "proxy" => self.proxy_query.as_str(),
+            "rule" => self.rule_query.as_str(),
+            "conn" => self.conn_query.as_str(),
+            _ => self.log_query.as_str(),
+        };
+        let invalid = self.text_search(kind, query).invalid();
+        let mut row = h_flex().gap_1().items_center();
+        for (flag, zh, en) in [("case", "大小写", "Aa"), ("word", "全字", "Word"), ("regex", "正则", ".*")] {
+            let on = self.marked(&format!("{kind}-{flag}"));
+            let key = format!("{kind}-{flag}");
+            let label = self.say(zh, en).to_string();
+            let mut button = Button::new(SharedString::from(format!("search-{kind}-{flag}"))).xsmall().label(SharedString::from(label));
+            button = if on { button.primary() } else { button.ghost() };
+            row = row.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_mark(&key);
+                cx.notify();
+            })));
+        }
+        if invalid {
+            row = row.child(div().text_xs().text_color(rgb(0xFF453A)).child(self.say("无效的正则表达式", "Invalid regular expression")));
+        }
+        row.into_any_element()
+    }
+}
+
+fn parse_theme_color(text: &str) -> Option<gpui_kit::Hsla> {
+    let text = text.trim().trim_start_matches('#');
+    if text.len() != 6 { return None; }
+    let raw = u32::from_str_radix(text, 16).ok()?;
+    Some(rgb(raw).into())
 }
 
 pub(crate) fn set_input(input: &Entity<InputState>, value: &str, window: &mut Window, cx: &mut App) {
@@ -482,7 +788,11 @@ impl Render for VergeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare(window, cx);
         let english = self.en();
-        v_flex().size_full().overflow_hidden().bg(page_bg(cx)).text_color(ink(cx)).font_family("Segoe UI")
+        let font = {
+            let custom = self.snap.verge.theme.font_family.trim();
+            if custom.is_empty() { "Segoe UI".to_string() } else { custom.to_string() }
+        };
+        v_flex().size_full().overflow_hidden().bg(page_bg(cx)).text_color(ink(cx)).font_family(font)
             .child(TitleBar::new())
             .child(
                 div().flex().flex_row().flex_1().w_full().min_w(px(0.)).min_h(px(0.)).overflow_hidden()
@@ -493,7 +803,6 @@ impl Render for VergeApp {
             .children(self.viewer_layer(window, cx))
             .children(if self.home_settings { Some(self.home_settings_layer(cx)) } else { None })
             .children(self.net_settings_layer(cx))
-            .children(self.home_menu_layer(window, cx))
     }
 }
 
@@ -539,6 +848,7 @@ impl VergeApp {
                         )
                     }),
             )
+            .when(self.working(), |this| this.child(widgets::spin()))
             .when(!self.collapsed, |this| this.child(div().text_sm().font_semibold().child("Clash Verge")))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.nav_menu = false;
@@ -591,6 +901,7 @@ impl VergeApp {
             })))
             .child(self.menu_item(self.say("恢复默认排序", "Restore order"), cx.listener(|this, _, _, cx| {
                 this.marks.remove("menu-order");
+                this.send(Cmd::PatchVergeLines { key: "menu_order".into(), lines: Vec::new() });
                 this.nav_menu = false;
                 cx.notify();
             })))
@@ -640,9 +951,13 @@ impl VergeApp {
             )
     }
 
+    pub(crate) fn graph_history(&self) -> Vec<(u64, u64)> {
+        self.frozen_history.as_ref().unwrap_or(&self.history).iter().copied().collect()
+    }
+
     fn sparkline(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let history: Vec<(u64, u64)> = self.history.iter().copied().collect();
-        widgets::traffic_plot("side", &widgets::spark_window(&history), 56.0, false, "", "")
+        let history = self.graph_history();
+        widgets::traffic_plot("side", &widgets::spark_window(&history), 56.0, false, "", "", false)
     }
 
     fn meter(&self, cx: &mut Context<Self>, icon: IconName, parts: (String, String), color: impl Into<gpui_kit::Hsla> + Clone) -> impl IntoElement {
@@ -656,7 +971,7 @@ impl VergeApp {
     fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: gpui_kit::AnyElement = match self.page {
             Page::Home => self.home_page(cx).into_any_element(),
-            Page::Proxies => self.proxies_page(cx).into_any_element(),
+            Page::Proxies => self.proxies_page(window, cx).into_any_element(),
             Page::Profiles => self.profiles_page(window, cx).into_any_element(),
             Page::Connections => self.connections_page(window, cx).into_any_element(),
             Page::Rules => self.rules_page(window, cx).into_any_element(),
@@ -692,7 +1007,7 @@ impl VergeApp {
         })
     }
 
-    fn viewer_layer(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn viewer_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.viewer_open { return None; }
         let title = self.viewer_title.clone();
         let uid = self.viewer_uid.clone();
@@ -708,11 +1023,15 @@ impl VergeApp {
                     this.marks.remove("editor-ready");
                     cx.notify();
                 }))))
-                .child(if structured { self.profile_editor(cx) } else if let Some(body) = body { Textarea::new(&body).h(px(400.)).into_any_element() } else { div().flex_1().child(self.viewer_cache.clone()).into_any_element() })
-                .when(uid.is_some() && !structured, |this| this.child(Button::new("save-viewer").primary().small().label(self.say("保存", "Save")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(if structured { self.profile_editor(window, cx) } else if let Some(body) = body { Textarea::new(&body).h(px(400.)).into_any_element() } else { div().flex_1().child(self.viewer_cache.clone()).into_any_element() })
+                .when(uid.is_some() && !structured, |this| this.child(Button::new("save-viewer").primary().small().loading(self.busy_prefix("profile:") || self.busy("pac-save")).label(self.say("保存", "Save")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     if let (Some(uid), Some(body)) = (this.viewer_uid.clone(), this.viewer_body.clone()) {
                         let text = body.read(cx).value().to_string();
-                        this.send(Cmd::SaveProfileFile { uid, body: text });
+                        if uid == "__pac__" {
+                            this.request("pac-save", Cmd::SavePac(text));
+                        } else {
+                            this.request(format!("profile:{uid}"), Cmd::SaveProfileFile { uid, body: text });
+                        }
                         this.viewer_open = false;
                         this.viewer_body = None;
                     }

@@ -10,19 +10,20 @@ use crate::widgets::{card_bg, ink, line, muted, page_frame};
 
 impl VergeApp {
     pub(crate) fn unlock_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.unlock_busy;
+        let busy = self.unlock_busy || self.busy("unlock-all");
         let rows = merge_rows(&self.unlocks);
         let empty = rows.is_empty();
         let actions = Button::new("unlock-all")
             .primary()
             .small()
+            .loading(busy)
             .label(if busy { self.say("测试中...", "Testing...") } else { self.say("测试全部", "Test All") })
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.unlock_busy || this.marks.keys().any(|key| key.starts_with("unlock-busy-")) {
                     return;
                 }
                 this.unlock_busy = true;
-                this.send(Cmd::UnlockAll);
+                this.request("unlock-all", Cmd::UnlockAll);
                 cx.notify();
             }));
         let body = if empty {
@@ -46,7 +47,7 @@ impl VergeApp {
     }
 
     fn item_busy(&self, name: &str) -> bool {
-        self.marked(&format!("unlock-busy-{name}"))
+        self.marked(&format!("unlock-busy-{name}")) || self.busy(&format!("unlock:{name}"))
     }
 
     fn unlock_card(&mut self, cx: &mut Context<Self>, row: &UnlockRow, item_busy: bool) -> impl IntoElement {
@@ -84,13 +85,14 @@ impl VergeApp {
                                         Button::new(SharedString::from(format!("unlock-one-{name}")))
                                             .xsmall()
                                             .ghost()
+                                            .loading(item_busy)
                                             .label(if item_busy { self.say("测试中...", "Testing...") } else { self.say("测试", "Test") })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if this.unlock_busy || this.item_busy(&name) {
                                                     return;
                                                 }
                                                 this.set_mark(format!("unlock-busy-{name}"), "1");
-                                                this.send(Cmd::UnlockOne(name.clone()));
+                                                this.request(format!("unlock:{name}"), Cmd::UnlockOne(name.clone()));
                                                 cx.notify();
                                             })),
                                     ),
