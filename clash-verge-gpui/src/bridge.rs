@@ -226,11 +226,12 @@ impl Backend {
             let _ = tx.send(Event::Settled { job });
             return;
         }
+        let full = !quick_refresh(&cmd);
         match self.dispatch(cmd).await {
             Ok(effect) => emit_effect(tx, effect),
             Err(error) => { let _ = tx.send(Event::Notice { ok: false, text: friendly(&error) }); }
         }
-        self.refresh_with(tx, watch, !quick_refresh(&cmd)).await;
+        self.refresh_with(tx, watch, full).await;
         let _ = tx.send(Event::Settled { job });
     }
 

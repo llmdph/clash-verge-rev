@@ -780,6 +780,12 @@ impl Store {
             } else {
                 map.insert(Value::String("desc".into()), Value::String(form.desc.trim().to_string()));
             }
+            let url = form.url.trim();
+            if url.is_empty() {
+                map.remove(Value::String("url".into()));
+            } else {
+                map.insert(Value::String("url".into()), Value::String(url.to_string()));
+            }
             let option = map
                 .entry(Value::String("option".into()))
                 .or_insert_with(|| Value::Mapping(Mapping::new()));

@@ -430,11 +430,7 @@ impl VergeApp {
                 .ghost()
                 .label(self.say("取消", "Cancel"))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.viewer_open = false;
-                    this.viewer_body = None;
-                    this.set_mark("profile-editor", "");
-                    this.marks.remove("editor-ready");
-                    this.marks.remove("editor-source");
+                    this.close_viewer();
                     cx.notify();
                 })),
         )
@@ -1075,11 +1071,7 @@ impl VergeApp {
                 if current {
                     self.request("reload", Cmd::ReloadRuntime);
                 }
-                self.viewer_open = false;
-                self.viewer_body = None;
-                self.set_mark("profile-editor", "");
-                self.marks.remove("editor-ready");
-                self.marks.remove("editor-source");
+                self.close_viewer();
             }
             Err(_) => self.toast(false, self.say("保存订阅失败", "Failed to save profile")),
         }

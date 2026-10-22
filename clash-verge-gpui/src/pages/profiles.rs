@@ -8,9 +8,10 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _,
-    Window, div, px, relative, rgb,
+    Context, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Window, div, px, relative, rgb,
 };
 
 use crate::app::{VergeApp, set_input};
@@ -43,13 +44,16 @@ impl VergeApp {
         body = body.children(remote).children(local);
         body = body
             .child(div().w_full().h(px(1.)).bg(line(cx)))
-            .children(self.profile_section("merge", true, cx))
-            .children(self.profile_section("script", true, cx))
-            .children(self.profile_section("groups", false, cx))
-            .children(self.profile_section("rules", false, cx))
-            .children(self.profile_section("proxies", false, cx))
-            .children(self.other_sections(cx));
-        div().relative().w_full().h_full().child(page_frame(cx, self.say("订阅", "Profiles"), actions, body)).when(self.marked("script-console"), |this| this.child(self.script_console(cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_3()
+                    .items_start()
+                    .child(self.global_card("Merge", cx))
+                    .child(self.global_card("Script", cx)),
+            );
+        div().relative().w_full().h_full().child(page_frame(cx, self.say("订阅", "Profiles"), actions, body)).when(self.marked("script-console"), |this| this.child(self.script_console(cx))).when(!self.mark_text("profile-dialog").is_empty(), |this| this.child(self.profile_dialog(cx)))
     }
 
     fn script_console(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -67,7 +71,7 @@ impl VergeApp {
         div().absolute().inset_0().bg(rgb(0x000000).opacity(0.45)).items_center().justify_center().child(
             v_flex().w(px(560.)).max_h(px(460.)).bg(card_bg(cx)).rounded(px(12.)).p(px(14.)).gap_2()
                 .child(h_flex().justify_between().items_center()
-                    .child(div().font_semibold().child(self.say("脚本控制台", "Script console")))
+                    .child(div().font_semibold().child(self.say("脚本控制台输出", "Script output")))
                     .child(Button::new("close-console").ghost().small().label(self.say("关闭", "Close")).on_click(cx.listener(|this, _, _, cx| {
                         this.set_mark("script-console", "0");
                         cx.notify();
@@ -261,6 +265,7 @@ impl VergeApp {
             .child(create.on_click(cx.listener(|this, _, window, cx| {
                 let open = this.marked("profile-new");
                 this.set_mark("profile-new", if open { "0" } else { "1" });
+                this.set_mark("profile-dialog", "");
                 this.set_mark("rename-uid", "");
                 if !open && this.mark_text("profile-kind").is_empty() {
                     this.set_mark("profile-kind", "remote");
@@ -480,30 +485,70 @@ impl VergeApp {
             )
     }
 
-    fn open_structured(&mut self, kind: &str, uid: &str) {
-        self.set_mark("profile-editor", kind);
+
+    fn open_text(&mut self, uid: &str, label: &str, hint: &str) {
+        self.set_mark("profile-editor", "");
+        self.marks.remove("editor-ready");
+        self.marks.remove("editor-source");
+        self.set_mark("viewer-label", label);
+        self.set_mark("viewer-hint", hint);
+        self.set_mark("profile-dialog", "");
+        self.request("viewer", Cmd::ViewProfile(uid.to_string()));
+    }
+
+    fn open_chain(&mut self, parent: &str, kind: &str, label: &str, hint: &str) {
+        let editor = match kind {
+            "proxies" => "nodes",
+            "groups" => "groups",
+            "rules" => "rules",
+            _ => "",
+        };
+        self.set_mark("profile-editor", editor);
         self.marks.remove("editor-ready");
         self.marks.remove("editor-source");
         self.set_mark("editor-bucket", "primary");
         self.set_mark("editor-index", "");
-        self.request("viewer", Cmd::ViewProfile(uid.to_string()));
+        self.set_mark("viewer-label", label);
+        self.set_mark("viewer-hint", hint);
+        self.set_mark("profile-dialog", "");
+        self.request("viewer", Cmd::OpenLinked { parent: parent.to_string(), kind: kind.to_string() });
     }
 
-    fn open_file(&mut self, uid: &str) {
-        self.set_mark("profile-editor", "");
-        self.marks.remove("editor-ready");
-        self.marks.remove("editor-source");
-        self.request("viewer", Cmd::ViewProfile(uid.to_string()));
+    fn begin_info(&mut self, profile: &ProfileCard, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mark("profile-new", "0");
+        self.set_mark("profile-dialog", "info");
+        self.set_mark("dialog-uid", profile.uid.clone());
+        set_input(&self.name_input, &profile.name, window, cx);
+        set_input(&self.desc_input, &profile.desc, window, cx);
+        set_input(&self.url_input, &profile.url, window, cx);
+        set_input(&self.ua_input, &profile.option.user_agent, window, cx);
+        let interval = if profile.option.update_interval == 0 { String::new() } else { profile.option.update_interval.to_string() };
+        let timeout = if profile.option.timeout_seconds == 0 { String::new() } else { profile.option.timeout_seconds.to_string() };
+        set_input(&self.interval_input, &interval, window, cx);
+        set_input(&self.timeout_input, &timeout, window, cx);
+        self.set_mark("form-with", if profile.option.with_proxy { "1" } else { "0" });
+        self.set_mark("form-self", if profile.option.self_proxy { "1" } else { "0" });
+        self.set_mark("form-cert", if profile.option.invalid_certs { "1" } else { "0" });
+        self.set_mark("form-auto", if profile.option.allow_auto { "1" } else { "0" });
+    }
+
+    pub(crate) fn reset_script_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(body) = self.viewer_body.clone() else { return };
+        body.update(cx, |state, cx| state.set_value(DEFAULT_SCRIPT.to_string(), window, cx));
     }
 
     fn profile_row(&mut self, profile: ProfileCard, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let uid = profile.uid.clone();
         let remote = profile.kind == "remote" || !profile.url.is_empty();
-        let renaming = self.mark_text("rename-uid") == uid;
         let batch = self.marked("profile-batch");
         let picked = self.marked(&format!("sel-{uid}"));
-        let more = self.marked(&format!("more-{uid}"));
-        let confirming = self.marked(&format!("confirm-{uid}"));
+        let selectable = profile.kind == "remote" || profile.kind == "local";
+        let current = profile.current;
+        let click_uid = uid.clone();
+        let dbl_uid = uid.clone();
+        let app = cx.entity();
+        let menu_profile = profile.clone();
+        let labels = menu_labels(self);
         let show_absolute = self.marked(&format!("ago-{uid}"));
         let border = if profile.current {
             rgb(0x0A84FF).into()
@@ -553,9 +598,24 @@ impl VergeApp {
             .extension_hint(&profile)
             .map(|(zh, en)| self.say(zh, en).to_string())
             .unwrap_or_default();
-        let show_hint = !hint_text.is_empty();
+        let show_hint = !hint_text.is_empty() && profile.uid != "Merge" && profile.uid != "Script";
 
         v_flex()
+            .id(SharedString::from(format!("profile-card-{uid}")))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if selectable && !current {
+                    this.request(format!("profile:{click_uid}"), Cmd::ActivateProfile(click_uid.clone()));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                if event.click_count == 2 && !selectable {
+                    let hint = if dbl_uid == "Script" { "global-script" } else if dbl_uid == "Merge" { "global-merge" } else { "" };
+                    let label = if this.en() { "Edit File" } else { "\u{7f16}\u{8f91}\u{6587}\u{4ef6}" };
+                    this.open_text(&dbl_uid, label, hint);
+                    cx.notify();
+                }
+            }))
             .w(px(320.))
             .flex_grow(1.)
             .gap_1()
@@ -564,7 +624,7 @@ impl VergeApp {
             .bg(card_bg(cx))
             .border_1()
             .border_color(border)
-            .child(self.card_top(&profile, &name, chip, batch, picked, remote, more, cx))
+            .child(self.card_top(&profile, &name, chip, batch, picked, remote, cx))
             .when(remote, |this| {
                 let uid = uid.clone();
                 let updated = updated.clone();
@@ -642,10 +702,7 @@ impl VergeApp {
                         .child(hint_text.clone()),
                 )
             })
-            .when(more, |this| this.child(self.profile_menu(&profile, cx)))
-            .when(confirming, |this| this.child(self.confirm_delete(&uid, cx)))
-            .when(renaming, |this| this.child(self.rename_row(&uid, cx)))
-            .when(self.mark_text("qr-uid") == uid, |this| this.child(qr_block(&profile.url, cx)))
+            .context_menu(move |menu, _, _| profile_context_menu(menu, app.clone(), menu_profile.clone(), batch, labels.clone()))
     }
 
     fn card_top(
@@ -656,7 +713,6 @@ impl VergeApp {
         batch: bool,
         picked: bool,
         remote: bool,
-        more: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let uid = profile.uid.clone();
@@ -677,24 +733,16 @@ impl VergeApp {
                         })),
                 )
             })
-            .child({
-                let uid = uid.clone();
+            .child(
                 div()
-                    .id(SharedString::from(format!("profile-name-{uid}")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if selectable {
-                            this.request(format!("profile:{uid}"), Cmd::ActivateProfile(uid.clone()));
-                            cx.notify();
-                        }
-                    }))
                     .flex_1()
                     .min_w(px(0.))
                     .text_size(px(18.))
                     .font_semibold()
                     .text_color(ink(cx))
                     .text_ellipsis()
-                    .child(name.to_string())
-            })
+                    .child(name.to_string()),
+            )
             .when(self.busy(&format!("profile:{uid}")), |this| this.child(crate::widgets::spin()))
             .when(!chip.is_empty(), |this| {
                 this.child(
@@ -725,32 +773,22 @@ impl VergeApp {
                         })),
                 )
             })
-            .child({
-                let uid = uid.clone();
-                let mut button = Button::new(SharedString::from(format!("more-{uid}")))
+
+            .when(profile.uid == "Script", |this| {
+                let failed = self
+                    .snap
+                    .script_logs
+                    .get("Script")
+                    .is_some_and(|rows| rows.iter().any(|(level, _)| level == "error" || level == "exception"));
+                let mut button = Button::new("open-script-console")
                     .xsmall()
-                    .label("···");
-                button = if more { button.primary() } else { button.ghost() };
-                button.on_click(cx.listener(move |this, _, _, cx| {
+                    .label(self.say("\u{811a}\u{672c}\u{63a7}\u{5236}\u{53f0}", "Script console"));
+                button = if failed { button.danger() } else { button.ghost() };
+                this.child(button.on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
-                    let key = format!("more-{uid}");
-                    let open = !this.marked(&key);
-                    let keys: Vec<_> = this
-                        .marks
-                        .keys()
-                        .filter(|item| item.starts_with("more-"))
-                        .cloned()
-                        .collect();
-                    for item in keys {
-                        this.marks.remove(&item);
-                    }
-                    if open {
-                        this.set_mark(key, "1");
-                    } else {
-                        this.set_mark(format!("confirm-{uid}"), "0");
-                    }
+                    this.set_mark("script-console", "1");
                     cx.notify();
-                }))
+                })))
             })
     }
 
@@ -782,220 +820,86 @@ impl VergeApp {
             )
     }
 
-    fn profile_menu(&mut self, profile: &ProfileCard, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let uid = profile.uid.clone();
-        let kind = profile.kind.clone();
-        let name = profile.name.clone();
-        let current = profile.current;
-        let selectable = kind == "remote" || kind == "local";
-        let remote = kind == "remote" || !profile.url.is_empty();
-        let home = profile.home.clone();
-        let desc = profile.desc.clone();
-        let agent = profile.option.user_agent.clone();
-        let interval = profile.option.update_interval;
-        let timeout = profile.option.timeout_seconds;
-        let with_proxy = profile.option.with_proxy;
-        let self_proxy = profile.option.self_proxy;
-        let invalid_certs = profile.option.invalid_certs;
-        let allow_auto = profile.option.allow_auto;
-        let url = profile.url.clone();
-        let mut menu = v_flex().gap_1().pt(px(4.));
-        if uid == "Script" {
-            let failed = self.snap.script_logs.get("Script").is_some_and(|rows| rows.iter().any(|(level, _)| level == "error" || level == "exception"));
-            menu = menu.child(self.menu_button(&uid, "console", self.say("脚本控制台", "Script console"), failed, cx, |this, _, cx| {
-                this.set_mark("script-console", "1");
-                cx.notify();
-            }));
+
+    fn global_card(&mut self, uid: &str, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        if let Some(profile) = self.snap.profiles.iter().find(|item| item.uid == uid).cloned() {
+            self.profile_row(profile, cx).into_any_element()
+        } else {
+            let kind = if uid == "Script" { "script" } else { "merge" };
+            self.extension_placeholder(kind, cx).into_any_element()
         }
-        if !home.is_empty() {
-            menu = menu.child(self.menu_button(&uid, "home", self.say("首 页", "Home"), false, cx, {
-                let home = home.clone();
-                move |_, _, _| open_url(&home)
-            }));
-        }
-        if selectable {
-            menu = menu.child(self.menu_button(&uid, "use", self.say("使用", "Select"), false, cx, {
-                let uid = uid.clone();
-                move |this, _, _| this.request(format!("profile:{uid}"), Cmd::ActivateProfile(uid.clone()))
-            }));
-            menu = menu.child(
-                self.menu_button(&uid, "info", self.say("编辑信息", "Edit Info"), false, cx, {
-                    let uid = uid.clone();
-                    let name = name.clone();
-                    move |this, window, cx| {
-                        this.set_mark("profile-new", "0");
-                        if this.mark_text("rename-uid") == uid {
-                            this.set_mark("rename-uid", "");
-                        } else {
-                            this.set_mark("rename-uid", uid.clone());
-                            this.name_draft = name.clone();
-                            set_input(&this.name_input, &name, window, cx);
-                            set_input(&this.desc_input, &desc, window, cx);
-                            set_input(&this.ua_input, &agent, window, cx);
-                            set_input(&this.interval_input, &if interval == 0 { String::new() } else { interval.to_string() }, window, cx);
-                            set_input(&this.timeout_input, &if timeout == 0 { String::new() } else { timeout.to_string() }, window, cx);
-                            this.set_mark("form-with", if with_proxy { "1" } else { "0" });
-                            this.set_mark("form-self", if self_proxy { "1" } else { "0" });
-                            this.set_mark("form-cert", if invalid_certs { "1" } else { "0" });
-                            this.set_mark("form-auto", if allow_auto { "1" } else { "0" });
-                        }
-                    }
-                }),
-            );
-        }
-        menu = menu.child(
-            self.menu_button(&uid, "file", self.say("编辑文件", "Edit File"), false, cx, {
-                let uid = uid.clone();
-                move |this, _, _| this.open_file(&uid)
-            }),
-        );
-        menu = menu.child(
-            self.menu_button(&uid, "open", self.say("打开文件", "Open File"), false, cx, {
-                let uid = uid.clone();
-                move |this, _, _| this.request(format!("profile-open:{uid}"), Cmd::OpenProfileFile(uid.clone()))
-            }),
-        );
-        if !url.is_empty() {
-            menu = menu.child(self.menu_button(&uid, "qr", self.say("分享二维码", "Share QR"), false, cx, {
-                let uid = uid.clone();
-                move |this, _, _| {
-                    let key = "qr-uid".to_string();
-                    if this.mark_text(&key) == uid {
-                        this.set_mark(key, "");
-                    } else {
-                        this.set_mark(key, uid.clone());
-                    }
-                }
-            }));
-        }
-        if selectable {
-            menu = menu.child(self.menu_button(&uid, "rules", self.say("编辑规则", "Edit Rules"), false, cx, {
-                let uid = uid.clone();
-                move |this, _, _| this.open_linked("rules", &uid, true)
-            }));
-            menu = menu.child(self.menu_button(&uid, "nodes", self.say("编辑节点", "Edit Proxies"), false, cx, {
-                let uid = uid.clone();
-                move |this, _, _| this.open_linked("proxies", &uid, true)
-            }));
-            menu = menu.child(self.menu_button(&uid, "groups", self.say("编辑代理组", "Edit Proxy Groups"), false, cx, {
-                let uid = uid.clone();
-                move |this, _, _| this.open_linked("groups", &uid, true)
-            }));
-            menu = menu.child(self.menu_button(&uid, "merge", self.say("扩展覆写配置", "Extend Config"), false, cx, {
-                let uid = uid.clone();
-                move |this, _, _| this.open_linked("merge", &uid, false)
-            }));
-            menu = menu.child(self.menu_button(&uid, "script", self.say("扩展脚本", "Extend Script"), false, cx, {
-                let uid = uid.clone();
-                move |this, _, _| this.open_linked("script", &uid, false)
-            }));
-        } else if kind == "rules" || kind == "proxies" || kind == "groups" {
-            let editor = match kind.as_str() {
-                "proxies" => "nodes",
-                "groups" => "groups",
-                _ => "rules",
-            };
-            let label = match kind.as_str() {
-                "proxies" => self.say("编辑节点", "Edit Proxies"),
-                "groups" => self.say("编辑代理组", "Edit Proxy Groups"),
-                _ => self.say("编辑规则", "Edit Rules"),
-            };
-            menu = menu.child(self.menu_button(&uid, "rules", label, false, cx, {
-                let uid = uid.clone();
-                let editor = editor.to_string();
-                move |this, _, _| this.open_structured(&editor, &uid)
-            }));
-        }
-        if kind == "script" {
-            menu = menu.child(self.menu_button(
-                &uid,
-                "reset",
-                self.say("重置为默认值", "Reset to Default"),
-                false,
-                cx,
-                {
-                    let uid = uid.clone();
-                    move |this, _, _| {
-                        this.request(format!("profile:{uid}"), Cmd::SaveProfileFile {
-                            uid: uid.clone(),
-                            body: DEFAULT_SCRIPT.to_string(),
-                        });
-                        if current {
-                            this.request("reload", Cmd::ReloadRuntime);
-                        }
-                    }
-                },
-            ));
-        }
-        if selectable {
-            menu = menu
-                .child(self.menu_button(&uid, "up", "↑", false, cx, {
-                    let uid = uid.clone();
-                    move |this, _, _| {
-                        this.send(Cmd::ReorderProfile {
-                            uid: uid.clone(),
-                            up: true,
-                        })
-                    }
-                }))
-                .child(self.menu_button(&uid, "down", "↓", false, cx, {
-                    let uid = uid.clone();
-                    move |this, _, _| {
-                        this.send(Cmd::ReorderProfile {
-                            uid: uid.clone(),
-                            up: false,
-                        })
-                    }
-                }));
-        }
-        if remote {
-            menu = menu.child(
-                self.menu_button(&uid, "update", self.say("更新", "Update"), false, cx, {
-                    let uid = uid.clone();
-                    move |this, _, _| this.request(format!("profile:{uid}"), Cmd::UpdateProfile { uid: uid.clone(), via: "direct".into() })
-                }),
-            );
-            menu = menu.child(
-                self.menu_button(&uid, "update-proxy", self.say("通过代理更新", "Update via Proxy"), false, cx, {
-                    let uid = uid.clone();
-                    move |this, _, _| this.request(format!("profile:{uid}"), Cmd::UpdateProfile { uid: uid.clone(), via: "proxy".into() })
-                }),
-            );
-        }
-        let kind_for_delete = kind.clone();
-        menu.child(self.menu_button(&uid, "del", self.say("删除", "Delete"), true, cx, {
-            let uid = uid.clone();
-            move |this, _, _| {
-                if this.marked("profile-batch") && (kind_for_delete == "remote" || kind_for_delete == "local") {
-                    this.toggle_mark(&format!("sel-{uid}"));
-                } else {
-                    this.set_mark(format!("confirm-{uid}"), "1");
-                }
-            }
-        }))
     }
 
-    fn menu_button<F>(
-        &mut self,
-        uid: &str,
-        id: &str,
-        label: &str,
-        danger: bool,
-        cx: &mut Context<Self>,
-        handle: F,
-    ) -> impl IntoElement + use<F>
-    where
-        F: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    {
-        let mut button = Button::new(SharedString::from(format!("menu-{id}-{uid}")))
-            .xsmall()
-            .label(label.to_string());
-        button = if danger { button.danger() } else { button.ghost() };
-        button.on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            handle(this, window, cx);
-            cx.notify();
-        }))
+    fn profile_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let kind = self.mark_text("profile-dialog");
+        let uid = self.mark_text("dialog-uid");
+        let profile = self.snap.profiles.iter().find(|item| item.uid == uid).cloned();
+        let title = match kind.as_str() {
+            "info" => self.say("\u{7f16}\u{8f91}\u{914d}\u{7f6e}", "Edit Profile"),
+            "qr" => self.say("\u{8ba2}\u{9605}\u{4e8c}\u{7ef4}\u{7801}", "Subscription QR Code"),
+            _ => self.say("\u{786e}\u{8ba4}\u{5220}\u{9664}", "Confirm deletion"),
+        };
+        let body: gpui_kit::AnyElement = if kind == "info" {
+            if let Some(profile) = profile.as_ref() {
+                self.edit_form(profile, cx).into_any_element()
+            } else {
+                div().into_any_element()
+            }
+        } else if kind == "qr" {
+            let url = profile.as_ref().map(|item| share_link(&item.url, &item.name)).unwrap_or_default();
+            qr_block(&url, cx)
+        } else if let Some(profile) = profile.as_ref() {
+            self.confirm_delete(&profile.uid, cx).into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        div()
+            .id("profile-dialog-mask")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(16.))
+            .bg(rgb(0x000000).opacity(0.45))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.set_mark("profile-dialog", "");
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("profile-dialog")
+                    .w(px(420.))
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_hidden()
+                    .bg(card_bg(cx))
+                    .rounded(px(12.))
+                    .p(px(14.))
+                    .gap_2()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(div().flex_1().min_w(px(0.)).font_semibold().text_ellipsis().child(title))
+                            .child(
+                                Button::new("close-profile-dialog")
+                                    .ghost()
+                                    .small()
+                                    .label(self.say("\u{5173}\u{95ed}", "Close"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_mark("profile-dialog", "");
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().w_full().max_h(px(520.)).overflow_y_scrollbar().id("profile-dialog-body").child(body)),
+            )
     }
 
     fn confirm_delete(&mut self, uid: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1028,7 +932,7 @@ impl VergeApp {
                             .label(self.say("确认", "Confirm"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.set_mark(format!("confirm-{uid_yes}"), "0");
+                                this.set_mark("profile-dialog", "");
                                 this.request(format!("profile:{uid_yes}"), Cmd::DeleteProfile(uid_yes.clone()));
                                 cx.notify();
                             })),
@@ -1040,87 +944,117 @@ impl VergeApp {
                             .label(self.say("取消", "Cancel"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.set_mark(format!("confirm-{uid_no}"), "0");
+                                this.set_mark("profile-dialog", "");
                                 cx.notify();
                             })),
                     ),
             )
     }
 
-    fn open_linked(&mut self, kind: &str, parent: &str, structured: bool) {
-        if structured {
-            let editor = match kind {
-                "proxies" => "nodes",
-                "groups" => "groups",
-                _ => "rules",
-            };
-            self.set_mark("profile-editor", editor);
-        } else {
-            self.set_mark("profile-editor", "");
-        }
-        self.marks.remove("editor-ready");
-        self.marks.remove("editor-source");
-        self.set_mark("editor-bucket", "primary");
-        self.set_mark("editor-index", "");
-        self.request("viewer", Cmd::OpenLinked { parent: parent.to_string(), kind: kind.to_string() });
-    }
 
-    fn rename_row(&mut self, uid: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let uid_save = uid.to_string();
+    fn edit_form(&mut self, profile: &ProfileCard, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let remote = profile.kind == "remote" || !profile.url.is_empty();
+        let uid = profile.uid.clone();
+        let save_uid = uid.clone();
+        let kind_label = if profile.kind == "local" {
+            self.say("\u{672c}\u{5730}", "Local")
+        } else {
+            self.say("\u{8fdc}\u{7a0b}", "Remote")
+        };
         v_flex()
             .gap_2()
-            .pt(px(4.))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("名称", "Name")))
+            .child(div().text_xs().text_color(muted(cx)).child(format!("{}  {kind_label}", self.say("\u{7c7b}\u{578b}", "Type"))))
+            .child(div().text_xs().text_color(muted(cx)).child(self.say("\u{540d}\u{79f0}", "Name")))
             .child(Input::new(&self.name_input).small())
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("描述", "Description")))
+            .child(div().text_xs().text_color(muted(cx)).child(self.say("\u{63cf}\u{8ff0}", "Description")))
             .child(Input::new(&self.desc_input).small())
-            .child(div().text_xs().text_color(muted(cx)).child("User-Agent"))
-            .child(Input::new(&self.ua_input).small())
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("更新间隔（分钟）", "Update interval (minutes)")))
-            .child(Input::new(&self.interval_input).small())
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("超时（秒）", "Timeout (seconds)")))
-            .child(Input::new(&self.timeout_input).small())
-            .child(form_switch(self, "form-with", "form-self", self.say("使用系统代理", "Use system proxy"), cx))
-            .child(form_switch(self, "form-self", "form-with", self.say("使用 Clash 代理", "Use Clash proxy"), cx))
-            .child(form_switch(self, "form-cert", "", self.say("允许无效证书", "Accept invalid certificates"), cx))
-            .child(form_switch(self, "form-auto", "", self.say("允许自动更新", "Allow auto update"), cx))
+            .when(remote, |this| {
+                this.child(div().text_xs().text_color(muted(cx)).child(self.say("\u{8ba2}\u{9605}\u{94fe}\u{63a5}", "Subscription URL")))
+                    .child(Input::new(&self.url_input).small())
+                    .child(div().text_xs().text_color(muted(cx)).child(self.say("\u{7528}\u{6237}\u{4ee3}\u{7406}", "User Agent")))
+                    .child(Input::new(&self.ua_input).small())
+                    .child(div().text_xs().text_color(muted(cx)).child(self.say("HTTP \u{8bf7}\u{6c42}\u{8d85}\u{65f6}\u{ff08}\u{79d2}\u{ff09}", "HTTP Request Timeout (seconds)")))
+                    .child(Input::new(&self.timeout_input).small())
+                    .child(div().text_xs().text_color(muted(cx)).child(self.say("\u{66f4}\u{65b0}\u{95f4}\u{9694}\u{ff08}\u{5206}\u{949f}\u{ff09}", "Update Interval (minutes)")))
+                    .child(Input::new(&self.interval_input).small())
+                    .child(form_switch(self, "form-with", "", self.say("\u{4f7f}\u{7528}\u{7cfb}\u{7edf}\u{4ee3}\u{7406}\u{66f4}\u{65b0}", "Use System Proxy"), cx))
+                    .child(form_switch(self, "form-self", "", self.say("\u{4f7f}\u{7528}\u{5185}\u{6838}\u{4ee3}\u{7406}\u{66f4}\u{65b0}", "Use Clash Proxy"), cx))
+                    .child(form_switch(self, "form-cert", "", self.say("\u{5141}\u{8bb8}\u{65e0}\u{6548}\u{8bc1}\u{4e66}\u{ff08}\u{5371}\u{9669}\u{ff09}", "Allows Invalid Certificates (Danger)"), cx))
+                    .child(form_switch(self, "form-auto", "", self.say("\u{5141}\u{8bb8}\u{81ea}\u{52a8}\u{66f4}\u{65b0}", "Allow Auto Update"), cx))
+            })
             .child(
-                Button::new(SharedString::from(format!("save-name-{uid_save}")))
-                    .xsmall()
-                    .primary()
-                    .label(self.say("保存", "Save"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        let name = this.name_input.read(cx).value().trim().to_string();
-                        if name.is_empty() {
-                            this.toast(false, this.say("请填写名称", "Enter a name"));
-                        } else {
-                            this.send(Cmd::SaveProfileForm(ProfileForm {
-                                uid: uid_save.clone(),
-                                name,
-                                desc: this.desc_input.read(cx).value().trim().to_string(),
-                                user_agent: this.ua_input.read(cx).value().trim().to_string(),
-                                update_interval: this.interval_input.read(cx).value().trim().parse().unwrap_or(0),
-                                timeout_seconds: this.timeout_input.read(cx).value().trim().parse().unwrap_or(0),
-                                with_proxy: this.marked("form-with"),
-                                self_proxy: this.marked("form-self"),
-                                invalid_certs: this.marked("form-cert"),
-                                allow_auto: this.marked("form-auto"),
-                            }));
-                            this.set_mark("rename-uid", "");
-                        }
-                        cx.notify();
-                    })),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(SharedString::from(format!("save-info-{uid}")))
+                            .small()
+                            .primary()
+                            .label(self.say("\u{4fdd}\u{5b58}", "Save"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let name = this.name_input.read(cx).value().trim().to_string();
+                                let url = this.url_input.read(cx).value().trim().to_string();
+                                if name.is_empty() {
+                                    this.toast(false, this.say("\u{8bf7}\u{586b}\u{5199}\u{540d}\u{79f0}", "Enter a name"));
+                                } else if remote && url.is_empty() {
+                                    this.toast(false, this.say("\u{8bf7}\u{8f93}\u{5165}\u{8ba2}\u{9605}\u{94fe}\u{63a5}", "Enter a subscription URL"));
+                                } else {
+                                    this.send(Cmd::SaveProfileForm(ProfileForm {
+                                        uid: save_uid.clone(),
+                                        name,
+                                        desc: this.desc_input.read(cx).value().trim().to_string(),
+                                        url,
+                                        user_agent: this.ua_input.read(cx).value().trim().to_string(),
+                                        update_interval: this.interval_input.read(cx).value().trim().parse().unwrap_or(0),
+                                        timeout_seconds: this.timeout_input.read(cx).value().trim().parse().unwrap_or(0),
+                                        with_proxy: this.marked("form-with"),
+                                        self_proxy: this.marked("form-self"),
+                                        invalid_certs: this.marked("form-cert"),
+                                        allow_auto: this.marked("form-auto"),
+                                    }));
+                                    this.set_mark("profile-dialog", "");
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("cancel-info-{uid}")))
+                            .small()
+                            .ghost()
+                            .label(self.say("\u{53d6}\u{6d88}", "Cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.set_mark("profile-dialog", "");
+                                cx.notify();
+                            })),
+                    ),
             )
     }
 
     fn extension_hint(&self, profile: &ProfileCard) -> Option<(&'static str, &'static str)> {
-        match profile.kind.as_str() {
-            "merge" if profile.uid == "Merge" => Some((
+        Self::hint_lines(profile.kind.as_str(), profile.uid.as_str())
+    }
+
+    pub(crate) fn viewer_hint_text(&self) -> String {
+        let key = self.mark_text("viewer-hint");
+        let (kind, uid) = match key.as_str() {
+            "global-merge" => ("merge", "Merge"),
+            "global-script" => ("script", "Script"),
+            "profile-merge" => ("merge", ""),
+            "profile-script" => ("script", ""),
+            _ => return String::new(),
+        };
+        Self::hint_lines(kind, uid).map(|(zh, en)| self.say(zh, en).to_string()).unwrap_or_default()
+    }
+
+
+    fn hint_lines(kind: &str, uid: &str) -> Option<(&'static str, &'static str)> {
+        match kind {
+            "merge" if uid == "Merge" => Some((
                 "对所有订阅生效，在应用设置之后合并；后续的全局脚本、订阅扩展配置和订阅脚本仍可修改结果。",
                 "Applies to all profiles, after app settings. The global script, profile config and profile script can still change the result.",
             )),
-            "script" if profile.uid == "Script" => Some((
+            "script" if uid == "Script" => Some((
                 "对所有订阅生效，接收全局扩展配置合并后的结果；后续的订阅扩展配置和订阅脚本仍可修改结果。",
                 "Applies to all profiles, using the result of the global config merge. The profile config and profile script can still change the result.",
             )),
@@ -1211,6 +1145,175 @@ impl VergeApp {
             self.toast(false, self.say("仅支持 YAML 文件", "Only YAML Files Supported"));
         }
     }
+}
+
+
+#[derive(Clone)]
+struct ProfileMenuLabels {
+    home: String,
+    select: String,
+    qr: String,
+    info: String,
+    file: String,
+    rules: String,
+    proxies: String,
+    groups: String,
+    merge: String,
+    script: String,
+    open: String,
+    update: String,
+    update_proxy: String,
+    delete: String,
+}
+
+fn menu_labels(app: &VergeApp) -> ProfileMenuLabels {
+    ProfileMenuLabels {
+        home: app.say("\u{9996} \u{9875}", "Home").to_string(),
+        select: app.say("\u{4f7f}\u{7528}", "Select").to_string(),
+        qr: app.say("\u{5206}\u{4eab}\u{4e8c}\u{7ef4}\u{7801}", "Share QR Code").to_string(),
+        info: app.say("\u{7f16}\u{8f91}\u{4fe1}\u{606f}", "Edit Info").to_string(),
+        file: app.say("\u{7f16}\u{8f91}\u{6587}\u{4ef6}", "Edit File").to_string(),
+        rules: app.say("\u{7f16}\u{8f91}\u{89c4}\u{5219}", "Edit Rules").to_string(),
+        proxies: app.say("\u{7f16}\u{8f91}\u{8282}\u{70b9}", "Edit Proxies").to_string(),
+        groups: app.say("\u{7f16}\u{8f91}\u{4ee3}\u{7406}\u{7ec4}", "Edit Proxy Groups").to_string(),
+        merge: app.say("\u{6269}\u{5c55}\u{8986}\u{5199}\u{914d}\u{7f6e}", "Extend Config").to_string(),
+        script: app.say("\u{6269}\u{5c55}\u{811a}\u{672c}", "Extend Script").to_string(),
+        open: app.say("\u{6253}\u{5f00}\u{6587}\u{4ef6}", "Open File").to_string(),
+        update: app.say("\u{66f4}\u{65b0}", "Update").to_string(),
+        update_proxy: app.say("\u{66f4}\u{65b0}\u{ff08}\u{4ee3}\u{7406}\u{ff09}", "Update via proxy").to_string(),
+        delete: app.say("\u{5220}\u{9664}", "Delete").to_string(),
+    }
+}
+
+fn menu_act(
+    app: &Entity<VergeApp>,
+    label: impl Into<SharedString>,
+    action: impl Fn(&mut VergeApp, &mut Window, &mut Context<VergeApp>) + 'static,
+) -> PopupMenuItem {
+    let app = app.clone();
+    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+        app.update(cx, |this, cx| {
+            action(this, window, cx);
+            cx.notify();
+        });
+    })
+}
+
+fn danger_act(
+    app: &Entity<VergeApp>,
+    label: String,
+    action: impl Fn(&mut VergeApp, &mut Window, &mut Context<VergeApp>) + 'static,
+) -> PopupMenuItem {
+    let app = app.clone();
+    let shown = label.clone();
+    PopupMenuItem::element(move |_, _| div().text_color(rgb(0xEE443A)).child(shown.clone())).on_click(move |_, window, cx| {
+        app.update(cx, |this, cx| {
+            action(this, window, cx);
+            cx.notify();
+        });
+    })
+}
+
+fn profile_context_menu(menu: PopupMenu, app: Entity<VergeApp>, profile: ProfileCard, batch: bool, labels: ProfileMenuLabels) -> PopupMenu {
+    let mut menu = menu.min_w(px(168.)).scrollable(true).max_h(px(480.));
+    let selectable = profile.kind == "remote" || profile.kind == "local";
+    if !selectable {
+        let uid = profile.uid.clone();
+        let hint = match profile.uid.as_str() {
+            "Script" => "global-script",
+            "Merge" => "global-merge",
+            _ if profile.kind == "script" => "profile-script",
+            _ if profile.kind == "merge" => "profile-merge",
+            _ => "",
+        };
+        let label = labels.file.clone();
+        menu = menu.item(menu_act(&app, labels.file.clone(), move |this, _, _| this.open_text(&uid, &label, hint)));
+        let uid = profile.uid.clone();
+        menu = menu.item(menu_act(&app, labels.open.clone(), move |this, _, _| {
+            this.request(format!("profile-open:{uid}"), Cmd::OpenProfileFile(uid.clone()));
+        }));
+        return menu;
+    }
+    if !profile.home.is_empty() {
+        let home = profile.home.clone();
+        menu = menu.item(menu_act(&app, labels.home.clone(), move |_, _, _| open_url(&home)));
+    }
+    let uid = profile.uid.clone();
+    menu = menu.item(menu_act(&app, labels.select.clone(), move |this, _, _| {
+        this.request(format!("profile:{uid}"), Cmd::ActivateProfile(uid.clone()));
+    }));
+    if !profile.url.is_empty() {
+        let uid = profile.uid.clone();
+        menu = menu.item(menu_act(&app, labels.qr.clone(), move |this, _, _| {
+            this.set_mark("profile-new", "0");
+            this.set_mark("profile-dialog", "qr");
+            this.set_mark("dialog-uid", uid.clone());
+        }));
+    }
+    let info = profile.clone();
+    menu = menu.item(menu_act(&app, labels.info.clone(), move |this, window, cx| this.begin_info(&info, window, cx)));
+    let uid = profile.uid.clone();
+    let label = labels.file.clone();
+    menu = menu.item(menu_act(&app, labels.file.clone(), move |this, _, _| this.open_text(&uid, &label, "")));
+    let uid = profile.uid.clone();
+    let label = labels.rules.clone();
+    menu = menu.item(menu_act(&app, labels.rules.clone(), move |this, _, _| this.open_chain(&uid, "rules", &label, "")));
+    let uid = profile.uid.clone();
+    let label = labels.proxies.clone();
+    menu = menu.item(menu_act(&app, labels.proxies.clone(), move |this, _, _| this.open_chain(&uid, "proxies", &label, "")));
+    let uid = profile.uid.clone();
+    let label = labels.groups.clone();
+    menu = menu.item(menu_act(&app, labels.groups.clone(), move |this, _, _| this.open_chain(&uid, "groups", &label, "")));
+    let uid = profile.uid.clone();
+    let label = labels.merge.clone();
+    menu = menu.item(menu_act(&app, labels.merge.clone(), move |this, _, _| this.open_chain(&uid, "merge", &label, "profile-merge")));
+    let uid = profile.uid.clone();
+    let label = labels.script.clone();
+    menu = menu.item(menu_act(&app, labels.script.clone(), move |this, _, _| this.open_chain(&uid, "script", &label, "profile-script")));
+    let uid = profile.uid.clone();
+    menu = menu.item(menu_act(&app, labels.open.clone(), move |this, _, _| {
+        this.request(format!("profile-open:{uid}"), Cmd::OpenProfileFile(uid.clone()));
+    }));
+    if !profile.url.is_empty() {
+        let uid = profile.uid.clone();
+        menu = menu.item(menu_act(&app, labels.update.clone(), move |this, _, _| {
+            this.request(format!("profile:{uid}"), Cmd::UpdateProfile { uid: uid.clone(), via: "direct".into() });
+        }));
+        let uid = profile.uid.clone();
+        menu = menu.item(menu_act(&app, labels.update_proxy.clone(), move |this, _, _| {
+            this.request(format!("profile:{uid}"), Cmd::UpdateProfile { uid: uid.clone(), via: "proxy".into() });
+        }));
+    }
+    let uid = profile.uid.clone();
+    let kind = profile.kind.clone();
+    menu.item(danger_act(&app, labels.delete.clone(), move |this, _, _| {
+        if batch && (kind == "remote" || kind == "local") {
+            this.toggle_mark(&format!("sel-{uid}"));
+        } else {
+            this.set_mark("profile-new", "0");
+            this.set_mark("profile-dialog", "delete");
+            this.set_mark("dialog-uid", uid.clone());
+        }
+    }))
+}
+
+fn share_link(url: &str, name: &str) -> String {
+    if url.is_empty() {
+        return String::new();
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}name={}", encode_component(name))
+}
+
+fn encode_component(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn schedule_text(app: &VergeApp, profile: &ProfileCard) -> String {

@@ -62,6 +62,7 @@ pub struct VergeApp {
     pub name_draft: String,
     pub log_input: Entity<InputState>,
     pub name_input: Entity<InputState>,
+    pub url_input: Entity<InputState>,
     pub desc_input: Entity<InputState>,
     pub ua_input: Entity<InputState>,
     pub interval_input: Entity<InputState>,
@@ -144,6 +145,7 @@ impl VergeApp {
         let conn_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索连接"));
         let log_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索日志"));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
+        let url_input = cx.new(|cx| InputState::new(window, cx).placeholder("订阅链接"));
         let desc_input = cx.new(|cx| InputState::new(window, cx).placeholder("描述"));
         let ua_input = cx.new(|cx| InputState::new(window, cx).placeholder("User-Agent"));
         let interval_input = cx.new(|cx| InputState::new(window, cx).placeholder("分钟，留空为不自动更新"));
@@ -285,6 +287,7 @@ impl VergeApp {
             name_draft: String::new(),
             log_input,
             name_input,
+            url_input,
             desc_input,
             ua_input,
             interval_input,
@@ -506,7 +509,9 @@ impl VergeApp {
                 self.unlock_busy = false;
             }
             Event::Viewer { title, body, profile_uid } => {
-                self.viewer_title = title;
+                let label = self.mark_text("viewer-label");
+                self.viewer_title = if label.is_empty() { title } else { label };
+                self.set_mark("viewer-label", "");
                 self.viewer_uid = profile_uid;
                 self.viewer_open = true;
                 self.viewer_body = None;
@@ -792,7 +797,7 @@ impl Render for VergeApp {
             let custom = self.snap.verge.theme.font_family.trim();
             if custom.is_empty() { "Segoe UI".to_string() } else { custom.to_string() }
         };
-        v_flex().size_full().overflow_hidden().bg(page_bg(cx)).text_color(ink(cx)).font_family(font)
+        v_flex().relative().size_full().overflow_hidden().bg(page_bg(cx)).text_color(ink(cx)).font_family(font)
             .child(TitleBar::new())
             .child(
                 div().flex().flex_row().flex_1().w_full().min_w(px(0.)).min_h(px(0.)).overflow_hidden()
@@ -1007,37 +1012,138 @@ impl VergeApp {
         })
     }
 
+    pub(crate) fn close_viewer(&mut self) {
+        self.viewer_open = false;
+        self.viewer_body = None;
+        self.set_mark("profile-editor", "");
+        self.set_mark("viewer-hint", "");
+        self.set_mark("viewer-label", "");
+        self.marks.remove("editor-ready");
+        self.marks.remove("editor-source");
+    }
+
     fn viewer_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.viewer_open { return None; }
         let title = self.viewer_title.clone();
         let uid = self.viewer_uid.clone();
         let body = self.viewer_body.clone();
         let structured = matches!(self.mark_text("profile-editor").as_str(), "rules" | "nodes" | "groups");
-        let height = if structured { px(640.) } else { px(520.) };
-        Some(div().absolute().inset_0().bg(rgb(0x000000).opacity(0.45)).items_center().justify_center().child(
-            v_flex().w(px(760.)).h(height).bg(card_bg(cx)).rounded(px(12.)).p(px(14.)).gap_2()
-                .child(h_flex().justify_between().items_center().child(div().font_semibold().child(title.clone())).child(Button::new("close-viewer").ghost().small().label(self.say("关闭", "Close")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.viewer_open = false;
-                    this.viewer_body = None;
-                    this.set_mark("profile-editor", "");
-                    this.marks.remove("editor-ready");
+        let hint = self.viewer_hint_text();
+        let script_file = uid.as_deref() == Some("Script") && !structured;
+        let content = if structured {
+            self.profile_editor(window, cx)
+        } else if let Some(body) = body {
+            Textarea::new(&body).h(px(420.)).into_any_element()
+        } else {
+            div().w_full().child(self.viewer_cache.clone()).into_any_element()
+        };
+        Some(
+            div()
+                .id("profile-viewer-mask")
+                .absolute()
+                .top(px(36.))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(16.))
+                .bg(rgb(0x000000).opacity(0.45))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.close_viewer();
                     cx.notify();
-                }))))
-                .child(if structured { self.profile_editor(window, cx) } else if let Some(body) = body { Textarea::new(&body).h(px(400.)).into_any_element() } else { div().flex_1().child(self.viewer_cache.clone()).into_any_element() })
-                .when(uid.is_some() && !structured, |this| this.child(Button::new("save-viewer").primary().small().loading(self.busy_prefix("profile:") || self.busy("pac-save")).label(self.say("保存", "Save")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let (Some(uid), Some(body)) = (this.viewer_uid.clone(), this.viewer_body.clone()) {
-                        let text = body.read(cx).value().to_string();
-                        if uid == "__pac__" {
-                            this.request("pac-save", Cmd::SavePac(text));
-                        } else {
-                            this.request(format!("profile:{uid}"), Cmd::SaveProfileFile { uid, body: text });
-                        }
-                        this.viewer_open = false;
-                        this.viewer_body = None;
-                    }
-                    cx.notify();
-                }))))
-        ))
+                }))
+                .child(
+                    v_flex()
+                        .id("profile-viewer")
+                        .w(px(760.))
+                        .max_w_full()
+                        .max_h_full()
+                        .overflow_hidden()
+                        .bg(card_bg(cx))
+                        .rounded(px(12.))
+                        .p(px(14.))
+                        .gap_2()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(div().flex_1().min_w(px(0.)).font_semibold().text_ellipsis().child(title))
+                                .child(
+                                    Button::new("close-viewer")
+                                        .ghost()
+                                        .small()
+                                        .label(self.say("关闭", "Close"))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.close_viewer();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(!hint.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(muted(cx))
+                                    .whitespace_normal()
+                                    .child(hint.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .max_h(px(460.))
+                                .overflow_y_scrollbar()
+                                .id("profile-viewer-body")
+                                .child(content),
+                        )
+                        .when(uid.is_some() && !structured, |this| {
+                            this.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_2()
+                                    .when(script_file, |row| {
+                                        row.child(
+                                            Button::new("reset-script")
+                                                .ghost()
+                                                .small()
+                                                .label(self.say("重置为默认值", "Reset to Default"))
+                                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                                    this.reset_script_draft(window, cx);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("save-viewer")
+                                            .primary()
+                                            .small()
+                                            .loading(self.busy_prefix("profile:") || self.busy("pac-save"))
+                                            .label(self.say("保存", "Save"))
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                if let (Some(uid), Some(body)) = (this.viewer_uid.clone(), this.viewer_body.clone()) {
+                                                    let text = body.read(cx).value().to_string();
+                                                    if uid == "__pac__" {
+                                                        this.request("pac-save", Cmd::SavePac(text));
+                                                    } else {
+                                                        this.request(format!("profile:{uid}"), Cmd::SaveProfileFile { uid, body: text });
+                                                    }
+                                                    this.close_viewer();
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        }),
+                ),
+        )
     }
 
     fn home_settings_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {

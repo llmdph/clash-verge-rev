@@ -426,6 +426,7 @@ pub struct ProfileForm {
     pub uid: String,
     pub name: String,
     pub desc: String,
+    pub url: String,
     pub user_agent: String,
     pub update_interval: u64,
     pub timeout_seconds: u64,
