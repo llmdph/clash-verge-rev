@@ -1,13 +1,16 @@
+use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::sync::{Mutex, OnceLock};
 
 use crate::app::{VergeApp, set_input};
 use crate::model::{Cmd, ConnectionRow, Page};
 use crate::motion;
 use crate::style::*;
 use crate::widgets::{
-    self, accent, bytes, card_bg, danger_color, dark, hover_bg, info_color, ink, line, line_strong,
-    muted, page_frame_fixed, proto_badge, speed, status_pill, subtle, success_color, warning_color,
-    well_bg,
+    self, TextSearch, accent, bytes, card_bg, danger_color, dark, hover_bg, info_color, ink, line,
+    line_strong, muted, page_frame_fixed, proto_badge, speed, status_pill, subtle, success_color,
+    warning_color, well_bg,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -18,7 +21,8 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement, SharedString, Window, div, px, rgb,
+    IntoElement, MouseButton, ParentElement, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Window, div, px, rgb,
 };
 
 #[cfg(target_os = "windows")]
@@ -27,6 +31,205 @@ const MONO_FONT: &str = "Consolas";
 const MONO_FONT: &str = "Menlo";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const MONO_FONT: &str = "monospace";
+
+const DEFAULT_HIDDEN_COLUMNS: &[&str] = &["ulSpeed", "time", "source", "remoteDestination", "type"];
+
+#[derive(Default)]
+struct PausedConnStore {
+    active: Vec<ConnectionRow>,
+    closed: Vec<ConnectionRow>,
+}
+
+#[derive(Clone, Default)]
+struct RulePolicyLookup {
+    policy: Option<String>,
+    has_no_resolve: bool,
+}
+
+type RulePolicyCacheEntry = ((String, String, String), RulePolicyLookup);
+
+static PAUSED_CONNS: OnceLock<Mutex<PausedConnStore>> = OnceLock::new();
+static RULE_MODAL_ROW: OnceLock<Mutex<Option<ConnectionRow>>> = OnceLock::new();
+static RULE_POLICY_CACHE: OnceLock<Mutex<Option<RulePolicyCacheEntry>>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct VisibleColumn {
+    id: &'static str,
+    width: f32,
+    right: bool,
+    grow: bool,
+    mono: bool,
+}
+
+fn conn_x_scroll() -> ScrollHandle {
+    thread_local! {
+        static HANDLE: ScrollHandle = ScrollHandle::new();
+    }
+    HANDLE.with(ScrollHandle::clone)
+}
+
+fn store_paused_conns(active: &[ConnectionRow], closed: &VecDeque<ConnectionRow>) {
+    let lock = PAUSED_CONNS.get_or_init(|| Mutex::new(PausedConnStore::default()));
+    if let Ok(mut guard) = lock.lock() {
+        guard.active.clear();
+        guard.active.extend(active.iter().cloned());
+        guard.closed.clear();
+        guard.closed.extend(closed.iter().cloned());
+    }
+}
+
+fn clear_paused_conns() {
+    if let Some(lock) = PAUSED_CONNS.get() {
+        if let Ok(mut guard) = lock.lock() {
+            guard.active.clear();
+            guard.closed.clear();
+        }
+    }
+}
+
+fn clear_paused_active() {
+    if let Some(lock) = PAUSED_CONNS.get() {
+        if let Ok(mut guard) = lock.lock() {
+            guard.active.clear();
+        }
+    }
+}
+
+fn clear_paused_closed() {
+    if let Some(lock) = PAUSED_CONNS.get() {
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed.clear();
+        }
+    }
+}
+
+fn remove_paused_active(id: &str) {
+    if let Some(lock) = PAUSED_CONNS.get() {
+        if let Ok(mut guard) = lock.lock() {
+            guard.active.retain(|row| row.id != id);
+        }
+    }
+}
+
+fn set_rule_modal_row(row: Option<ConnectionRow>) {
+    let lock = RULE_MODAL_ROW.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = row;
+    }
+}
+
+fn get_rule_modal_row() -> Option<ConnectionRow> {
+    RULE_MODAL_ROW
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
+fn clear_rule_policy_cache() {
+    if let Some(lock) = RULE_POLICY_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn peek_cached_connection_rule_policy(
+    profile_uid: &str,
+    rule_type: &str,
+    target_value: &str,
+) -> RulePolicyLookup {
+    if profile_uid.is_empty() || rule_type.is_empty() || target_value.is_empty() {
+        return RulePolicyLookup::default();
+    }
+    let Some(lock) = RULE_POLICY_CACHE.get() else {
+        return RulePolicyLookup::default();
+    };
+    let Ok(guard) = lock.lock() else {
+        return RulePolicyLookup::default();
+    };
+    let Some(((p_uid, r_type, t_val), val)) = guard.as_ref() else {
+        return RulePolicyLookup::default();
+    };
+    if p_uid == profile_uid && r_type == rule_type && t_val == target_value {
+        val.clone()
+    } else {
+        RulePolicyLookup::default()
+    }
+}
+
+fn cached_connection_rule_policy(
+    profile_uid: &str,
+    rules_uid: &str,
+    rule_type: &str,
+    target_value: &str,
+) -> RulePolicyLookup {
+    if profile_uid.is_empty() || rule_type.is_empty() || target_value.is_empty() {
+        return RulePolicyLookup::default();
+    }
+    let key = (
+        profile_uid.to_string(),
+        rule_type.to_string(),
+        target_value.to_string(),
+    );
+    let lock = RULE_POLICY_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((cached_key, cached_val)) = guard.as_ref() {
+            if *cached_key == key {
+                return cached_val.clone();
+            }
+        }
+    }
+    let policy = crate::store::find_connection_rule_policy(rule_type, target_value);
+    let has_no_resolve = policy.is_some()
+        && matches!(rule_type, "IP-CIDR" | "IP-CIDR6")
+        && existing_rule_has_no_resolve(rules_uid, rule_type, target_value);
+    let result = RulePolicyLookup {
+        policy,
+        has_no_resolve,
+    };
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((key, result.clone()));
+    }
+    result
+}
+
+fn existing_rule_has_no_resolve(rules_uid: &str, rule_type: &str, rule_value: &str) -> bool {
+    if rules_uid.is_empty() {
+        return false;
+    }
+    let path = crate::store::app_home()
+        .join("profiles")
+        .join(format!("{rules_uid}.yaml"));
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&body) else {
+        return false;
+    };
+    let Some(map) = doc.as_mapping() else {
+        return false;
+    };
+    for key in ["prepend", "append"] {
+        let Some(seq) = map
+            .get(serde_yaml_ng::Value::String(key.into()))
+            .and_then(serde_yaml_ng::Value::as_sequence)
+        else {
+            continue;
+        };
+        for item in seq {
+            let Some(raw) = item.as_str() else { continue };
+            let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+            if parts.len() == 4
+                && parts[0] == rule_type
+                && parts[1] == rule_value
+                && parts[3] == "no-resolve"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 impl VergeApp {
     pub(crate) fn connections_page(
@@ -40,17 +243,48 @@ impl VergeApp {
         let table = self.marked("conn-table");
         let paused = self.marked("conn-paused");
         let closed_tab = self.mark_text("conn-tab") == "closed";
-        let active_len = self.connection_source(false).len();
-        let closed_len = self.connection_source(true).len();
-        let rows = self.connection_rows(closed_tab, table);
-        let total_matched = rows.len();
-        let has_rows = !rows.is_empty();
-        let hidden = total_matched.saturating_sub(300);
-        let shown: Vec<_> = rows.into_iter().take(300).collect();
         let selected_id = self.mark_text("conn-detail");
-        let detail = self.find_connection(&selected_id);
         let rule_dialog_open = self.marked("conn-rule-open");
         let cols_modal_open = table && self.marked("conn-cols");
+
+        if !rule_dialog_open {
+            clear_rule_policy_cache();
+            set_rule_modal_row(None);
+        }
+
+        let search = self.text_search("conn", &self.conn_query);
+        let invalid_regex = search.invalid();
+        let has_query = !self.conn_query.is_empty();
+        let net_filter = self.mark_text("conn-net");
+        let sort_mark = self.mark_text("conn-sort");
+        let order_mark = self.mark_text("conn-order");
+
+        // Compute counts, filtered/sorted top-300 rows, and detail match in a single pass.
+        let (active_len, closed_len, total_matched, shown, detail) = if paused {
+            let lock = PAUSED_CONNS.get_or_init(|| Mutex::new(PausedConnStore::default()));
+            if let Ok(guard) = lock.lock() {
+                let active_refs: Vec<&ConnectionRow> = guard.active.iter().collect();
+                let closed_refs: Vec<&ConnectionRow> = guard.closed.iter().collect();
+                let source = if closed_tab { &closed_refs } else { &active_refs };
+                let (matched_len, shown) =
+                    select_connections(source, &search, &net_filter, table, &sort_mark, &order_mark);
+                let detail = find_detail(&selected_id, closed_tab, &active_refs, &closed_refs);
+                (active_refs.len(), closed_refs.len(), matched_len, shown, detail)
+            } else {
+                (0, 0, 0, Vec::new(), None)
+            }
+        } else {
+            let active_refs: Vec<&ConnectionRow> = self.snap.connections.iter().collect();
+            let closed_refs: Vec<&ConnectionRow> = self.closed.iter().collect();
+            let source = if closed_tab { &closed_refs } else { &active_refs };
+            let (matched_len, shown) =
+                select_connections(source, &search, &net_filter, table, &sort_mark, &order_mark);
+            let detail = find_detail(&selected_id, closed_tab, &active_refs, &closed_refs);
+            (active_refs.len(), closed_refs.len(), matched_len, shown, detail)
+        };
+
+        let has_rows = total_matched > 0;
+        let hidden = total_matched.saturating_sub(300);
 
         let pause_label = if paused {
             self.say("继续", "Resume")
@@ -69,13 +303,9 @@ impl VergeApp {
         let pause_btn = pause_btn.on_click(cx.listener(|this, _, _, cx| {
             if this.marked("conn-paused") {
                 this.set_mark("conn-paused", "0");
-                this.set_mark("conn-hold", "");
-                this.set_mark("conn-hold-closed", "");
+                clear_paused_conns();
             } else {
-                let active = encode_rows(&this.snap.connections);
-                let closed = this.closed.iter().cloned().collect::<Vec<_>>();
-                this.set_mark("conn-hold", active);
-                this.set_mark("conn-hold-closed", encode_rows(&closed));
+                store_paused_conns(&this.snap.connections, &this.closed);
                 this.set_mark("conn-paused", "1");
             }
             cx.notify();
@@ -138,7 +368,7 @@ impl VergeApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.request("conn-all", Cmd::CloseAllConnections);
                         if this.marked("conn-paused") {
-                            this.set_mark("conn-hold", "");
+                            clear_paused_active();
                         }
                         if this.mark_text("conn-tab") != "closed" {
                             this.set_mark("conn-detail", "");
@@ -165,6 +395,13 @@ impl VergeApp {
             }),
         );
 
+        let net_pills = h_flex()
+            .gap(px(4.))
+            .items_center()
+            .child(self.conn_net_pill("all", "", self.say("全部", "All"), accent(cx), cx))
+            .child(self.conn_net_pill("tcp", "tcp", "TCP", info_color(), cx))
+            .child(self.conn_net_pill("udp", "udp", "UDP", warning_color(), cx));
+
         let mut toolbar = h_flex()
             .w_full()
             .flex_none()
@@ -172,13 +409,29 @@ impl VergeApp {
             .items_center()
             .flex_wrap()
             .child(tab_switch)
+            .child(net_pills)
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(180.))
-                    .child(Input::new(&self.conn_input).small()),
+                div().flex_1().min_w(px(180.)).child(
+                    Input::new(&self.conn_input)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).xsmall().text_color(subtle(cx)))
+                        .when(has_query, |input| {
+                            input.suffix(
+                                Button::new("conn-search-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::X)
+                                    .tooltip(self.say("清空搜索", "Clear search"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        set_input(&this.conn_input, "", window, cx);
+                                        this.conn_query.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                ),
             )
-            .child(self.search_tools("conn", cx));
+            .child(self.conn_search_tools(invalid_regex, cx));
 
         if !table {
             toolbar = toolbar.child(self.order_button(cx));
@@ -196,7 +449,7 @@ impl VergeApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.closed.clear();
                         if this.marked("conn-paused") {
-                            this.set_mark("conn-hold-closed", "");
+                            clear_paused_closed();
                         }
                         this.set_mark("conn-detail", "");
                         cx.notify();
@@ -237,7 +490,7 @@ impl VergeApp {
                 ))
                 .into_any_element()
         } else if shown.is_empty() {
-            let searching = !self.conn_query.trim().is_empty();
+            let searching = !self.conn_query.trim().is_empty() || !net_filter.is_empty();
             let title = if searching {
                 self.say("没有匹配的连接", "No Matching Connections")
             } else if closed_tab {
@@ -247,8 +500,8 @@ impl VergeApp {
             };
             let subtitle = if searching {
                 self.say(
-                    "尝试调整搜索关键词或匹配选项",
-                    "Try adjusting your search query or filter options.",
+                    "尝试调整搜索关键词或协议筛选条件",
+                    "Try adjusting your search query or network filter.",
                 )
             } else if closed_tab {
                 self.say(
@@ -261,6 +514,23 @@ impl VergeApp {
                     "Network requests routed through the proxy will appear here in real time.",
                 )
             };
+            let reset_btn = if searching {
+                Some(
+                    Button::new("conn-clear-filter")
+                        .small()
+                        .ghost()
+                        .label(self.say("重置筛选", "Clear Filter"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_mark("conn-net", "");
+                            set_input(&this.conn_input, "", window, cx);
+                            this.conn_query.clear();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
             div()
                 .flex_1()
                 .w_full()
@@ -272,7 +542,7 @@ impl VergeApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(widgets::empty_state(cx, IconName::Globe, title, subtitle, None))
+                .child(widgets::empty_state(cx, IconName::Globe, title, subtitle, reset_btn))
                 .into_any_element()
         } else if table {
             self.connection_table(shown, &selected_id, closed_tab, hidden, total_matched, cx)
@@ -295,9 +565,10 @@ impl VergeApp {
         } else {
             None
         };
-        let detail_drawer = detail.map(|row| self.connection_drawer(row, closed_tab, cx));
+        let detail_fallback = detail.as_ref().map(|(row, _)| row.clone());
+        let detail_drawer = detail.map(|(row, is_active)| self.connection_drawer(row, is_active, cx));
         let rule_modal = if rule_dialog_open {
-            self.connection_rule_modal(cx)
+            self.connection_rule_modal(detail_fallback, cx)
         } else {
             None
         };
@@ -317,6 +588,98 @@ impl VergeApp {
             .children(cols_modal)
             .children(detail_drawer)
             .children(rule_modal)
+    }
+
+    fn conn_net_pill(
+        &self,
+        id: &'static str,
+        value: &'static str,
+        label: &str,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.mark_text("conn-net") == value;
+        let next_value = value.to_string();
+        let is_dark = dark(cx);
+        let pill_bg = if selected {
+            color.opacity(if is_dark { 0.22 } else { 0.14 })
+        } else {
+            card_bg(cx)
+        };
+        let pill_border = if selected {
+            color.opacity(0.6)
+        } else {
+            line(cx)
+        };
+        let pill_hover_bg = if selected {
+            color.opacity(if is_dark { 0.28 } else { 0.18 })
+        } else {
+            hover_bg(cx)
+        };
+        let pill_hover_border = if selected {
+            color.opacity(0.75)
+        } else {
+            line_strong(cx)
+        };
+        h_flex()
+            .id(SharedString::from(format!("conn-net-{id}")))
+            .px(px(9.))
+            .py(px(4.))
+            .items_center()
+            .rounded(px(999.))
+            .cursor_pointer()
+            .border_1()
+            .bg(pill_bg)
+            .border_color(pill_border)
+            .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(if selected { color } else { ink(cx) })
+                    .child(label.to_string()),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_mark("conn-net", next_value.clone());
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn conn_search_tools(&mut self, invalid: bool, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = h_flex().gap_1().items_center();
+        for (flag, zh, en) in [("case", "Aa", "Aa"), ("word", "全字", "Word"), ("regex", ".*", ".*")]
+        {
+            let on = self.marked(&format!("conn-{flag}"));
+            let key = format!("conn-{flag}");
+            let label = self.say(zh, en).to_string();
+            let tip = match flag {
+                "case" => self.say("区分大小写", "Match Case"),
+                "word" => self.say("全字匹配", "Match Whole Word"),
+                _ => self.say("正则表达式", "Use Regular Expression"),
+            };
+            let mut button = Button::new(SharedString::from(format!("search-conn-{flag}")))
+                .xsmall()
+                .tooltip(tip)
+                .label(SharedString::from(label));
+            button = if on { button.primary() } else { button.ghost() };
+            row = row.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_mark(&key);
+                cx.notify();
+            })));
+        }
+        if invalid {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(danger_color())
+                    .child(self.say("无效正则", "Invalid regex")),
+            );
+        }
+        row.into_any_element()
     }
 
     fn ensure_conn_rule_subscription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -360,12 +723,19 @@ impl VergeApp {
         if self.marked("conn-cols-ready") {
             return;
         }
-        if let Some((order, hidden)) = crate::store::load_connection_columns() {
-            if !order.is_empty() {
-                self.set_mark("conn-col-order", order);
+        match crate::store::load_connection_columns() {
+            Some((order, hidden)) => {
+                if !order.is_empty() {
+                    self.set_mark("conn-col-order", order);
+                }
+                for id in hidden.split(',') {
+                    if !id.is_empty() {
+                        self.set_mark(format!("conn-hide-{id}"), "1");
+                    }
+                }
             }
-            for id in hidden.split(',') {
-                if !id.is_empty() {
+            None => {
+                for id in DEFAULT_HIDDEN_COLUMNS {
                     self.set_mark(format!("conn-hide-{id}"), "1");
                 }
             }
@@ -385,13 +755,13 @@ impl VergeApp {
     fn default_columns() -> [&'static str; 12] {
         [
             "host",
+            "chains",
+            "rule",
+            "process",
             "download",
             "upload",
             "dlSpeed",
             "ulSpeed",
-            "chains",
-            "rule",
-            "process",
             "time",
             "source",
             "remoteDestination",
@@ -418,6 +788,27 @@ impl VergeApp {
         ids
     }
 
+    fn visible_columns(&self) -> Vec<VisibleColumn> {
+        self.column_ids()
+            .into_iter()
+            .filter(|id| !self.marked(&format!("conn-hide-{id}")))
+            .map(|id| {
+                let (width, right, grow) = Self::column_spec(id);
+                let mono = matches!(
+                    id,
+                    "download" | "upload" | "dlSpeed" | "ulSpeed" | "source" | "remoteDestination"
+                );
+                VisibleColumn {
+                    id,
+                    width,
+                    right,
+                    grow,
+                    mono,
+                }
+            })
+            .collect()
+    }
+
     fn column_label(&self, id: &str) -> String {
         match id {
             "host" => self.say("主机", "Host").to_string(),
@@ -437,14 +828,14 @@ impl VergeApp {
 
     fn column_spec(id: &str) -> (f32, bool, bool) {
         match id {
-            "host" => (170., false, true),
-            "download" | "upload" | "dlSpeed" | "ulSpeed" => (82., true, false),
-            "chains" => (150., false, true),
-            "rule" => (140., false, false),
-            "process" => (116., false, false),
-            "time" => (96., true, false),
-            "source" | "remoteDestination" => (136., false, false),
-            _ => (96., false, false),
+            "host" => (144., false, true),
+            "download" | "upload" | "dlSpeed" | "ulSpeed" => (72., true, false),
+            "chains" => (116., false, true),
+            "rule" => (112., false, false),
+            "process" => (92., false, false),
+            "time" => (82., true, false),
+            "source" | "remoteDestination" => (132., false, false),
+            _ => (90., false, false),
         }
     }
 
@@ -575,9 +966,15 @@ impl VergeApp {
                         .label(self.say("重置默认", "Reset Default"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.marks.retain(|key, _| !key.starts_with("conn-hide-"));
+                            for id in DEFAULT_HIDDEN_COLUMNS {
+                                this.set_mark(format!("conn-hide-{id}"), "1");
+                            }
                             this.marks.remove("conn-col-order");
                             this.set_mark("conn-sort", "");
-                            crate::store::save_connection_columns("", "");
+                            crate::store::save_connection_columns(
+                                "",
+                                &DEFAULT_HIDDEN_COLUMNS.join(","),
+                            );
                             cx.notify();
                         })),
                 )
@@ -602,7 +999,7 @@ impl VergeApp {
         widgets::modal_shell(
             "conn-cols",
             440.0,
-            460.0,
+            440.0,
             self.say("列设置", "Column Settings"),
             Some((IconName::Columns3, accent(cx))),
             move |window, cx| on_close(&(), window, cx),
@@ -612,96 +1009,10 @@ impl VergeApp {
         )
     }
 
-    fn connection_source(&self, closed_tab: bool) -> Vec<ConnectionRow> {
-        if self.marked("conn-paused") {
-            let key = if closed_tab {
-                "conn-hold-closed"
-            } else {
-                "conn-hold"
-            };
-            return decode_rows(&self.mark_text(key));
-        }
-        if closed_tab {
-            self.closed.iter().cloned().collect()
-        } else {
-            self.snap.connections.clone()
-        }
-    }
-
-    fn find_connection(&self, id: &str) -> Option<ConnectionRow> {
-        if id.is_empty() {
-            return None;
-        }
-        let active = self.connection_source(false);
-        let closed = self.connection_source(true);
-        active.into_iter().chain(closed).find(|row| row.id == id)
-    }
-
     fn forget_held(&mut self, id: &str) {
-        if !self.marked("conn-paused") {
-            return;
+        if self.marked("conn-paused") {
+            remove_paused_active(id);
         }
-        let rows = decode_rows(&self.mark_text("conn-hold"));
-        let rows: Vec<_> = rows.into_iter().filter(|row| row.id != id).collect();
-        self.set_mark("conn-hold", encode_rows(&rows));
-    }
-
-    fn connection_rows(&self, closed_tab: bool, table: bool) -> Vec<ConnectionRow> {
-        let search = self.text_search("conn", &self.conn_query);
-        let mut rows = self.connection_source(closed_tab);
-        if !search.idle() {
-            rows.retain(|row| {
-                search.hit(&row.host)
-                    || search.hit(&row.raw_host)
-                    || search.hit(&row.destination)
-                    || search.hit(&row.process)
-                    || search.hit(&row.process_path)
-                    || search.hit(&row.source)
-                    || search.hit(&row.rule)
-                    || search.hit(&row.chains)
-                    || search.hit(&row.network)
-            });
-        }
-        if table {
-            self.sort_table(&mut rows);
-        } else {
-            match self.mark_text("conn-order").as_str() {
-                "up" => rows.sort_by_key(|row| std::cmp::Reverse(row.upload)),
-                "down" => rows.sort_by_key(|row| std::cmp::Reverse(row.download)),
-                "dlSpeed" => rows.sort_by_key(|row| std::cmp::Reverse(row.download_speed)),
-                _ => rows.sort_by_key(|row| std::cmp::Reverse(start_epoch(&row.start))),
-            }
-        }
-        rows
-    }
-
-    fn sort_table(&self, rows: &mut [ConnectionRow]) {
-        let raw = self.mark_text("conn-sort");
-        let (field, desc) = if let Some(field) = raw.strip_prefix('-') {
-            (field.to_string(), true)
-        } else {
-            (raw, false)
-        };
-        if field.is_empty() {
-            return;
-        }
-        rows.sort_by(|left, right| {
-            let order = match field.as_str() {
-                "download" => left.download.cmp(&right.download),
-                "upload" => left.upload.cmp(&right.upload),
-                "time" => start_epoch(&left.start).cmp(&start_epoch(&right.start)),
-                "process" => left.process.cmp(&right.process),
-                "source" => left.source.cmp(&right.source),
-                "rule" => left.rule.cmp(&right.rule),
-                "chains" => display_chains(&left.chains).cmp(&display_chains(&right.chains)),
-                "type" => type_label(left).cmp(&type_label(right)),
-                "dlSpeed" => left.download_speed.cmp(&right.download_speed),
-                "ulSpeed" => left.upload_speed.cmp(&right.upload_speed),
-                "remoteDestination" => left.destination.cmp(&right.destination),
-                _ => left.host.cmp(&right.host),
-            };
-            if desc { order.reverse() } else { order }
-        });
     }
 
     fn connection_table(
@@ -713,12 +1024,30 @@ impl VergeApp {
         total_matched: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let head = self.connection_head(closed_tab, cx);
+        let visible_cols = self.visible_columns();
+        let english = self.en();
+        let head = self.connection_head(&visible_cols, closed_tab, cx);
         let mut lines = Vec::with_capacity(rows.len());
         for (idx, row) in rows.into_iter().enumerate() {
             let selected = !selected_id.is_empty() && row.id == selected_id;
-            lines.push(self.connection_table_row(idx, row, selected, closed_tab, cx));
+            lines.push(self.connection_table_row(
+                idx,
+                row,
+                &visible_cols,
+                selected,
+                closed_tab,
+                english,
+                cx,
+            ));
         }
+
+        let col_count = visible_cols.len() + usize::from(!closed_tab);
+        let min_table_w = visible_cols.iter().map(|c| c.width).sum::<f32>()
+            + if closed_tab { 0.0 } else { 28.0 }
+            + (col_count.saturating_sub(1) as f32) * 10.0
+            + 24.0;
+        let x_handle = conn_x_scroll();
+
         v_flex()
             .flex_1()
             .w_full()
@@ -730,15 +1059,38 @@ impl VergeApp {
             .border_color(line(cx))
             .when(!dark(cx), |s| s.shadow_xs())
             .overflow_hidden()
-            .child(head)
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .w_full()
                     .min_h(px(0.))
-                    .overflow_y_scrollbar()
-                    .id("conn-table-scroll")
-                    .child(v_flex().w_full().children(lines)),
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .id("conn-table-x")
+                            .size_full()
+                            .overflow_x_scroll()
+                            .track_scroll(&x_handle)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w(px(min_table_w))
+                                    .h_full()
+                                    .min_h(px(0.))
+                                    .child(head)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .w_full()
+                                            .min_h(px(0.))
+                                            .overflow_y_scrollbar()
+                                            .id("conn-table-scroll")
+                                            .child(v_flex().w_full().children(lines)),
+                                    ),
+                            ),
+                    )
+                    .horizontal_scrollbar(&x_handle),
             )
             .when(hidden > 0, |this| {
                 this.child(truncate_footer(
@@ -796,26 +1148,26 @@ impl VergeApp {
             .into_any_element()
     }
 
-    fn connection_head(&mut self, closed_tab: bool, cx: &mut Context<Self>) -> AnyElement {
-        let ids = self.column_ids();
+    fn connection_head(
+        &mut self,
+        visible_cols: &[VisibleColumn],
+        closed_tab: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut head = h_flex()
             .w_full()
             .flex_none()
             .px(px(12.))
             .py(px(8.))
-            .gap_3()
+            .gap(px(10.))
             .items_center()
             .bg(well_bg(cx).opacity(0.7))
             .border_b_1()
             .border_color(line(cx))
             .text_color(muted(cx));
-        for id in ids {
-            if self.marked(&format!("conn-hide-{id}")) {
-                continue;
-            }
-            let label = self.column_label(id);
-            let (width, right, grow) = Self::column_spec(id);
-            head = head.child(self.sortable_head(id, &label, width, right, grow, cx));
+        for col in visible_cols {
+            let label = self.column_label(col.id);
+            head = head.child(self.sortable_head(col.id, &label, col.width, col.right, col.grow, cx));
         }
         if !closed_tab {
             head = head.child(div().w(px(28.)).flex_none());
@@ -883,8 +1235,10 @@ impl VergeApp {
         &mut self,
         idx: usize,
         row: ConnectionRow,
+        visible_cols: &[VisibleColumn],
         selected: bool,
         closed_tab: bool,
+        english: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = row.id.clone();
@@ -895,7 +1249,7 @@ impl VergeApp {
             .w_full()
             .px(px(12.))
             .py(px(8.))
-            .gap_3()
+            .gap(px(10.))
             .items_center()
             .border_b_1()
             .border_color(line(cx).opacity(0.65))
@@ -910,12 +1264,8 @@ impl VergeApp {
                 }),
             );
 
-        for column in self.column_ids() {
-            if self.marked(&format!("conn-hide-{column}")) {
-                continue;
-            }
-            let (width, right, grow) = Self::column_spec(column);
-            let value = match column {
+        for col in visible_cols {
+            let value = match col.id {
                 "host" => dash(&row.host),
                 "download" => bytes(row.download),
                 "upload" => bytes(row.upload),
@@ -924,16 +1274,12 @@ impl VergeApp {
                 "chains" => dash(&display_chains(&row.chains)),
                 "rule" => dash(&row.rule),
                 "process" => dash(&row.process),
-                "time" => relative_time(&row.start, self.en()),
+                "time" => relative_time(&row.start, english),
                 "source" => dash(&row.source),
                 "remoteDestination" => dash(&row.destination),
                 _ => dash(&type_label(&row)),
             };
-            let mono = matches!(
-                column,
-                "download" | "upload" | "dlSpeed" | "ulSpeed" | "source" | "remoteDestination"
-            );
-            let color = match column {
+            let color = match col.id {
                 "host" => ink(cx),
                 "dlSpeed" if row.download_speed > 0 => accent(cx),
                 "ulSpeed" if row.upload_speed > 0 => warning_color(),
@@ -942,7 +1288,9 @@ impl VergeApp {
                 "chains" if !row.chains.is_empty() => accent(cx),
                 _ => muted(cx),
             };
-            line_el = line_el.child(conn_cell(value, width, right, grow, mono, color));
+            line_el = line_el.child(conn_cell(
+                value, col.width, col.right, col.grow, col.mono, color,
+            ));
         }
 
         if !closed_tab {
@@ -1139,7 +1487,7 @@ impl VergeApp {
     fn connection_drawer(
         &mut self,
         row: ConnectionRow,
-        closed_tab: bool,
+        is_active: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = row.id.clone();
@@ -1344,7 +1692,7 @@ impl VergeApp {
                 .items_center()
                 .gap_2()
                 .child(configure_btn)
-                .when(!closed_tab, |bar| {
+                .when(is_active, |bar| {
                     let close_id = id.clone();
                     bar.child(
                         Button::new(SharedString::from(format!("detail-close-{close_id}")))
@@ -1443,6 +1791,13 @@ impl VergeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        clear_rule_policy_cache();
+        let active_profile = self.snap.profiles.iter().find(|p| p.current);
+        let profile_uid = active_profile.map(|p| p.uid.as_str()).unwrap_or("");
+        let rules_uid = active_profile
+            .map(|p| p.option.rules.as_str())
+            .unwrap_or("");
+
         let targets = ConnectionRuleTargets::from_row(row);
         let initial_kind = targets.initial_kind();
         let initial_proc_mode = if targets.process_path.is_some() {
@@ -1452,23 +1807,30 @@ impl VergeApp {
         };
 
         let mut initial_domain_mode = "exact";
-        let mut initial_existing_policy = None;
+        let mut initial_lookup = RulePolicyLookup::default();
         if initial_kind == "domain" {
             if let Some(host) = &targets.domain {
-                if let Some(p) = crate::store::find_connection_rule_policy("DOMAIN", host) {
+                let exact = cached_connection_rule_policy(profile_uid, rules_uid, "DOMAIN", host);
+                if exact.policy.is_some() {
                     initial_domain_mode = "exact";
-                    initial_existing_policy = Some(p);
-                } else if let Some(p) =
-                    crate::store::find_connection_rule_policy("DOMAIN-SUFFIX", host)
-                {
-                    initial_domain_mode = "sub";
-                    initial_existing_policy = Some(p);
-                } else if let Some(root) = &targets.root_domain {
-                    if let Some(p) =
-                        crate::store::find_connection_rule_policy("DOMAIN-SUFFIX", root)
-                    {
-                        initial_domain_mode = "root";
-                        initial_existing_policy = Some(p);
+                    initial_lookup = exact;
+                } else {
+                    let sub =
+                        cached_connection_rule_policy(profile_uid, rules_uid, "DOMAIN-SUFFIX", host);
+                    if sub.policy.is_some() {
+                        initial_domain_mode = "sub";
+                        initial_lookup = sub;
+                    } else if let Some(root) = &targets.root_domain {
+                        let root_hit = cached_connection_rule_policy(
+                            profile_uid,
+                            rules_uid,
+                            "DOMAIN-SUFFIX",
+                            root,
+                        );
+                        if root_hit.policy.is_some() {
+                            initial_domain_mode = "root";
+                            initial_lookup = root_hit;
+                        }
                     }
                 }
             }
@@ -1476,38 +1838,51 @@ impl VergeApp {
 
         let (rule_type, rule_value) =
             targets.default_condition(initial_kind, initial_domain_mode, initial_proc_mode);
-        if initial_existing_policy.is_none() && !rule_type.is_empty() && !rule_value.is_empty() {
-            initial_existing_policy =
-                crate::store::find_connection_rule_policy(rule_type, &rule_value);
+        if initial_lookup.policy.is_none() && !rule_type.is_empty() && !rule_value.is_empty() {
+            initial_lookup =
+                cached_connection_rule_policy(profile_uid, rules_uid, rule_type, &rule_value);
         }
 
-        let default_policy = initial_existing_policy
+        let default_policy = initial_lookup
+            .policy
             .clone()
             .or_else(|| self.snap.groups.first().map(|g| g.name.clone()))
             .unwrap_or_else(|| "DIRECT".to_string());
 
-        self.set_mark("conn-rule-row", encode_rows(&[row.clone()]));
+        set_rule_modal_row(Some(row.clone()));
         self.set_mark("conn-rule-kind", initial_kind);
         self.set_mark("conn-rule-domain-mode", initial_domain_mode);
         self.set_mark("conn-rule-proc-mode", initial_proc_mode);
         self.set_mark("conn-rule-policy", default_policy);
         self.set_mark(
-            "conn-rule-cache-key",
-            format!("{rule_type}\u{1f}{rule_value}"),
-        );
-        self.set_mark(
-            "conn-rule-cache-policy",
-            initial_existing_policy.unwrap_or_default(),
+            "conn-rule-no-resolve",
+            if initial_lookup.has_no_resolve { "1" } else { "0" },
         );
         self.set_mark("conn-rule-open", "1");
         set_input(&self.conn_rule_input, &rule_value, window, cx);
     }
 
-    fn connection_rule_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let row = decode_rows(&self.mark_text("conn-rule-row"))
-            .into_iter()
-            .next()
-            .or_else(|| self.find_connection(&self.mark_text("conn-detail")))?;
+    fn connection_rule_modal(
+        &mut self,
+        detail_fallback: Option<ConnectionRow>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let row = get_rule_modal_row().or(detail_fallback)?;
+
+        let active_profile = self.snap.profiles.iter().find(|p| p.current);
+        let active_profile_uid = active_profile.map(|p| p.uid.clone()).unwrap_or_default();
+        let active_rules_uid = active_profile
+            .map(|p| p.option.rules.clone())
+            .unwrap_or_default();
+        let active_profile_name = active_profile
+            .map(|p| {
+                if p.name.is_empty() {
+                    p.uid.clone()
+                } else {
+                    p.name.clone()
+                }
+            })
+            .unwrap_or_default();
 
         let targets = ConnectionRuleTargets::from_row(&row);
         let kind = match self.mark_text("conn-rule-kind").as_str() {
@@ -1523,8 +1898,8 @@ impl VergeApp {
             _ => "exact",
         };
         let proc_mode = match self.mark_text("conn-rule-proc-mode").as_str() {
-            "name" if targets.process_name.is_some() => "name",
-            "path" if targets.process_path.is_some() => "path",
+            "name" => "name",
+            "path" => "path",
             _ => {
                 if targets.process_path.is_some() {
                     "path"
@@ -1537,25 +1912,35 @@ impl VergeApp {
         let raw_value = self.conn_rule_input.read(cx).value().to_string();
         let trimmed = raw_value.trim().to_string();
 
-        let (resolved_type, validation_err): (Option<&'static str>, Option<&'static str>) = match kind {
+        let (resolved_type, normalized_value, validation_err): (
+            Option<&'static str>,
+            String,
+            Option<&'static str>,
+        ) = match kind {
             "domain" => {
                 let rtype = if domain_mode == "exact" {
                     "DOMAIN"
                 } else {
                     "DOMAIN-SUFFIX"
                 };
-                if trimmed.is_empty() {
-                    (Some(rtype), Some(self.say("请输入域名", "Enter a domain name")))
-                } else if has_forbidden_chars(&trimmed) || !is_valid_fqdn(&trimmed) {
+                let normalized = trimmed.trim_end_matches('.').to_string();
+                if normalized.is_empty() {
                     (
                         Some(rtype),
+                        normalized,
+                        Some(self.say("请输入域名", "Enter a domain name")),
+                    )
+                } else if has_forbidden_chars(&trimmed) || !is_valid_fqdn(&normalized) {
+                    (
+                        Some(rtype),
+                        normalized,
                         Some(self.say(
                             "请输入有效的域名（不含协议、端口或逗号）",
                             "Enter a valid domain name (no scheme, port, or comma)",
                         )),
                     )
                 } else {
-                    (Some(rtype), None)
+                    (Some(rtype), normalized, None)
                 }
             }
             "process" => {
@@ -1567,57 +1952,56 @@ impl VergeApp {
                 if trimmed.is_empty() {
                     (
                         Some(rtype),
+                        trimmed,
                         Some(self.say("请输入进程路径或名称", "Enter a process path or name")),
                     )
                 } else if has_forbidden_chars(&trimmed) {
                     (
                         Some(rtype),
+                        trimmed,
                         Some(self.say("不能包含逗号或换行符", "Cannot contain commas or newlines")),
                     )
                 } else {
-                    (Some(rtype), None)
+                    (Some(rtype), trimmed, None)
                 }
             }
             "source" => match parse_cidr_rule(&trimmed, true) {
-                Some((rtype, _)) => (Some(rtype), None),
+                Some((rtype, cidr)) => (Some(rtype), cidr, None),
                 None => (
                     Some("SRC-IP-CIDR"),
+                    trimmed,
                     Some(self.say(
-                        "请输入有效的 IP/CIDR（如 192.168.1.10/32）",
-                        "Enter a valid IP/CIDR (e.g. 192.168.1.10/32)",
+                        "请输入有效的 IP 或 CIDR（如 192.168.1.10 或 192.168.1.10/32）",
+                        "Enter a valid IP or CIDR (e.g. 192.168.1.10 or 192.168.1.10/32)",
                     )),
                 ),
             },
             _ => match parse_cidr_rule(&trimmed, false) {
-                Some((rtype, _)) => (Some(rtype), None),
+                Some((rtype, cidr)) => (Some(rtype), cidr, None),
                 None => (
                     Some("IP-CIDR"),
+                    trimmed,
                     Some(self.say(
-                        "请输入有效的 IP/CIDR（如 1.1.1.1/32 或 2001:db8::1/128）",
-                        "Enter a valid IP/CIDR (e.g. 1.1.1.1/32 or 2001:db8::1/128)",
+                        "请输入有效的 IP 或 CIDR（如 1.1.1.1、1.1.1.1/32 或 2001:db8::1）",
+                        "Enter a valid IP or CIDR (e.g. 1.1.1.1, 1.1.1.1/32, or 2001:db8::1)",
                     )),
                 ),
             },
         };
 
         let rule_type = resolved_type.unwrap_or("DOMAIN");
-        let is_valid = validation_err.is_none() && !trimmed.is_empty();
+        let is_valid = validation_err.is_none() && !normalized_value.is_empty();
+        let supports_no_resolve = matches!(rule_type, "IP-CIDR" | "IP-CIDR6");
+        let no_resolve_on = supports_no_resolve && self.marked("conn-rule-no-resolve");
 
-        // Cache disk lookup of existing rule policy keyed by (rule_type, rule_value)
-        let existing_policy = if is_valid {
-            let cache_key = format!("{rule_type}\u{1f}{trimmed}");
-            if self.mark_text("conn-rule-cache-key") != cache_key {
-                let found = crate::store::find_connection_rule_policy(rule_type, &trimmed);
-                self.set_mark("conn-rule-cache-key", cache_key);
-                self.set_mark("conn-rule-cache-policy", found.clone().unwrap_or_default());
-                found
-            } else {
-                let cached = self.mark_text("conn-rule-cache-policy");
-                if cached.is_empty() { None } else { Some(cached) }
-            }
+        // Read cached lookup only — disk I/O runs exclusively in dialog open and mode-switch handlers.
+        let lookup = if is_valid {
+            peek_cached_connection_rule_policy(&active_profile_uid, rule_type, &normalized_value)
         } else {
-            None
+            RulePolicyLookup::default()
         };
+        let existing_policy = lookup.policy;
+        let existing_has_no_resolve = lookup.has_no_resolve;
 
         let mut policies: Vec<String> = vec![
             "DIRECT".to_string(),
@@ -1631,13 +2015,18 @@ impl VergeApp {
         }
 
         let mut selected_policy = self.mark_text("conn-rule-policy");
-        if selected_policy.is_empty() || !policies.contains(&selected_policy) {
+        if selected_policy.is_empty()
+            || (!self.snap.groups.is_empty() && !policies.contains(&selected_policy))
+        {
             selected_policy = existing_policy
                 .clone()
                 .filter(|p| policies.contains(p))
                 .or_else(|| self.snap.groups.first().map(|g| g.name.clone()))
                 .unwrap_or_else(|| "DIRECT".to_string());
             self.set_mark("conn-rule-policy", selected_policy.clone());
+        } else if !policies.contains(&selected_policy) {
+            // Preserve the user-selected group while `snap.groups` is transiently empty during reload.
+            policies.push(selected_policy.clone());
         }
 
         let kind_idx = match kind {
@@ -1647,6 +2036,8 @@ impl VergeApp {
             _ => 3,
         };
         let targets_for_kind = targets.clone();
+        let kind_profile_uid = active_profile_uid.clone();
+        let kind_rules_uid = active_rules_uid.clone();
         let kind_tabs = widgets::segmented_tabs(
             "conn-rule-kind-tabs",
             vec![
@@ -1673,13 +2064,22 @@ impl VergeApp {
                 this.set_mark("conn-rule-kind", next_kind);
                 this.set_mark("conn-rule-domain-mode", "exact");
                 this.set_mark("conn-rule-proc-mode", next_proc_mode);
-                this.set_mark("conn-rule-cache-key", "");
                 if !next_type.is_empty() && !next_val.is_empty() {
-                    if let Some(found) =
-                        crate::store::find_connection_rule_policy(next_type, &next_val)
-                    {
+                    let hit = cached_connection_rule_policy(
+                        &kind_profile_uid,
+                        &kind_rules_uid,
+                        next_type,
+                        &next_val,
+                    );
+                    if let Some(found) = hit.policy {
                         this.set_mark("conn-rule-policy", found);
                     }
+                    this.set_mark(
+                        "conn-rule-no-resolve",
+                        if hit.has_no_resolve { "1" } else { "0" },
+                    );
+                } else {
+                    this.set_mark("conn-rule-no-resolve", "0");
                 }
                 set_input(&this.conn_rule_input, &next_val, window, cx);
                 cx.notify();
@@ -1694,9 +2094,7 @@ impl VergeApp {
                 ];
                 let has_root = targets.root_domain.is_some();
                 if let Some(root) = &targets.root_domain {
-                    labels.push(
-                        format!("{} ({root})", self.say("根域名", "Root")).into(),
-                    );
+                    labels.push(format!("{} ({root})", self.say("根域名", "Root")).into());
                 }
                 let mode_idx = match domain_mode {
                     "sub" => 1,
@@ -1704,6 +2102,8 @@ impl VergeApp {
                     _ => 0,
                 };
                 let targets_for_domain = targets.clone();
+                let dom_profile_uid = active_profile_uid.clone();
+                let dom_rules_uid = active_rules_uid.clone();
                 Some(
                     v_flex()
                         .w_full()
@@ -1728,11 +2128,14 @@ impl VergeApp {
                                 let (next_type, next_val) = targets_for_domain
                                     .default_condition("domain", next_mode, "path");
                                 this.set_mark("conn-rule-domain-mode", next_mode);
-                                this.set_mark("conn-rule-cache-key", "");
                                 if !next_type.is_empty() && !next_val.is_empty() {
-                                    if let Some(found) = crate::store::find_connection_rule_policy(
-                                        next_type, &next_val,
-                                    ) {
+                                    let hit = cached_connection_rule_policy(
+                                        &dom_profile_uid,
+                                        &dom_rules_uid,
+                                        next_type,
+                                        &next_val,
+                                    );
+                                    if let Some(found) = hit.policy {
                                         this.set_mark("conn-rule-policy", found);
                                     }
                                 }
@@ -1744,52 +2147,52 @@ impl VergeApp {
                 )
             }
             "process" => {
-                let has_both = targets.process_path.is_some() && targets.process_name.is_some();
-                if has_both {
-                    let targets_for_proc = targets.clone();
-                    let proc_idx = if proc_mode == "name" { 1 } else { 0 };
-                    Some(
-                        v_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(muted(cx))
-                                    .child(self.say("进程匹配方式", "Process Match Mode")),
-                            )
-                            .child(widgets::segmented_tabs(
-                                "conn-rule-proc-mode",
-                                vec![
-                                    self.say("进程路径 (PROCESS-PATH)", "Path (PROCESS-PATH)").into(),
-                                    self.say("进程名 (PROCESS-NAME)", "Name (PROCESS-NAME)").into(),
-                                ],
-                                proc_idx,
-                                cx.listener(move |this, idx: &usize, window, cx| {
-                                    let next_mode = if *idx == 1 { "name" } else { "path" };
-                                    let (next_type, next_val) = targets_for_proc
-                                        .default_condition("process", "exact", next_mode);
-                                    this.set_mark("conn-rule-proc-mode", next_mode);
-                                    this.set_mark("conn-rule-cache-key", "");
-                                    if !next_type.is_empty() && !next_val.is_empty() {
-                                        if let Some(found) =
-                                            crate::store::find_connection_rule_policy(
-                                                next_type, &next_val,
-                                            )
-                                        {
-                                            this.set_mark("conn-rule-policy", found);
-                                        }
+                let targets_for_proc = targets.clone();
+                let proc_profile_uid = active_profile_uid.clone();
+                let proc_rules_uid = active_rules_uid.clone();
+                let proc_idx = if proc_mode == "name" { 1 } else { 0 };
+                Some(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(muted(cx))
+                                .child(self.say("进程匹配方式", "Process Match Mode")),
+                        )
+                        .child(widgets::segmented_tabs(
+                            "conn-rule-proc-mode",
+                            vec![
+                                self.say("进程路径 (PROCESS-PATH)", "Path (PROCESS-PATH)")
+                                    .into(),
+                                self.say("进程名 (PROCESS-NAME)", "Name (PROCESS-NAME)")
+                                    .into(),
+                            ],
+                            proc_idx,
+                            cx.listener(move |this, idx: &usize, window, cx| {
+                                let next_mode = if *idx == 1 { "name" } else { "path" };
+                                let (next_type, next_val) = targets_for_proc
+                                    .default_condition("process", "exact", next_mode);
+                                this.set_mark("conn-rule-proc-mode", next_mode);
+                                if !next_type.is_empty() && !next_val.is_empty() {
+                                    let hit = cached_connection_rule_policy(
+                                        &proc_profile_uid,
+                                        &proc_rules_uid,
+                                        next_type,
+                                        &next_val,
+                                    );
+                                    if let Some(found) = hit.policy {
+                                        this.set_mark("conn-rule-policy", found);
                                     }
-                                    set_input(&this.conn_rule_input, &next_val, window, cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .into_any_element(),
-                    )
-                } else {
-                    None
-                }
+                                }
+                                set_input(&this.conn_rule_input, &next_val, window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .into_any_element(),
+                )
             }
             _ => None,
         };
@@ -1806,12 +2209,12 @@ impl VergeApp {
                 ))
             }
             "source" if targets.source_cidr.is_none() => Some(self.say(
-                "当前连接不含源 IP，可手动输入 CIDR",
-                "This connection has no source IP; enter a CIDR manually.",
+                "当前连接不含源 IP，可手动输入 IP 或 CIDR",
+                "This connection has no source IP; enter an IP or CIDR manually.",
             )),
             "destination" if targets.dest_cidr.is_none() => Some(self.say(
-                "当前连接不含目标 IP，可手动输入 CIDR",
-                "This connection has no destination IP; enter a CIDR manually.",
+                "当前连接不含目标 IP，可手动输入 IP 或 CIDR",
+                "This connection has no destination IP; enter an IP or CIDR manually.",
             )),
             _ => None,
         };
@@ -1877,20 +2280,14 @@ impl VergeApp {
             })
             .collect();
 
-        let preview_line = if trimmed.is_empty() {
-            format!("{rule_type},<value>,{selected_policy}")
+        let no_resolve_suffix = if no_resolve_on { ",no-resolve" } else { "" };
+        let preview_line = if normalized_value.is_empty() {
+            format!("{rule_type},<value>,{selected_policy}{no_resolve_suffix}")
         } else {
-            format!("{rule_type},{trimmed},{selected_policy}")
+            format!("{rule_type},{normalized_value},{selected_policy}{no_resolve_suffix}")
         };
         let preview_copy = preview_line.clone();
         let non_rule_mode = !self.snap.verge.mode.eq_ignore_ascii_case("rule");
-        let active_profile_name = self
-            .snap
-            .profiles
-            .iter()
-            .find(|p| p.current)
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
 
         let body = v_flex()
             .w_full()
@@ -1927,6 +2324,35 @@ impl VergeApp {
                             .child(proto_badge(rule_type, cx)),
                     )
                     .child(Input::new(&self.conn_rule_input).small())
+                    .when(supports_no_resolve, |col| {
+                        col.child(
+                            h_flex()
+                                .w_full()
+                                .pt(px(4.))
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted(cx))
+                                        .child(self.say(
+                                            "跳过 DNS 解析 (no-resolve)",
+                                            "Skip DNS resolution (no-resolve)",
+                                        )),
+                                )
+                                .child(
+                                    Switch::new("conn-rule-no-resolve-switch")
+                                        .checked(no_resolve_on)
+                                        .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                            this.set_mark(
+                                                "conn-rule-no-resolve",
+                                                if *on { "1" } else { "0" },
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .when_some(validation_err, |col, err| {
                         col.child(
                             div()
@@ -2068,7 +2494,7 @@ impl VergeApp {
                         ),
                 )
             })
-            .when(!active_profile_name.is_empty(), |col| {
+            .when(!active_profile_uid.is_empty(), |col| {
                 let note = if self.en() {
                     format!("Target profile: {active_profile_name} · Applies to new connections")
                 } else {
@@ -2090,9 +2516,14 @@ impl VergeApp {
             self.say("添加规则", "Add Rule")
         };
         let save_type = rule_type.to_string();
-        let save_value = trimmed;
-        let save_policy = selected_policy;
-        let can_save = is_valid && !save_policy.is_empty() && !active_profile_name.is_empty();
+        let save_value = normalized_value;
+        // `store::upsert_connection_rule` preserves `,no-resolve` when updating an existing 4-part rule.
+        let save_policy = if no_resolve_on && !(is_updating && existing_has_no_resolve) {
+            format!("{selected_policy},no-resolve")
+        } else {
+            selected_policy
+        };
+        let can_save = is_valid && !save_policy.is_empty() && !active_profile_uid.is_empty();
 
         let footer = Some(
             h_flex()
@@ -2104,7 +2535,8 @@ impl VergeApp {
                         .label(self.say("取消", "Cancel"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_mark("conn-rule-open", "0");
-                            this.set_mark("conn-rule-cache-key", "");
+                            clear_rule_policy_cache();
+                            set_rule_modal_row(None);
                             cx.notify();
                         })),
                 )
@@ -2131,7 +2563,8 @@ impl VergeApp {
                                 },
                             );
                             this.set_mark("conn-rule-open", "0");
-                            this.set_mark("conn-rule-cache-key", "");
+                            clear_rule_policy_cache();
+                            set_rule_modal_row(None);
                             this.toast(true, toast_msg);
                             cx.notify();
                         })),
@@ -2141,7 +2574,8 @@ impl VergeApp {
 
         let on_close = cx.listener(|this, _: &(), _, cx| {
             this.set_mark("conn-rule-open", "0");
-            this.set_mark("conn-rule-cache-key", "");
+            clear_rule_policy_cache();
+            set_rule_modal_row(None);
             cx.notify();
         });
 
@@ -2154,7 +2588,7 @@ impl VergeApp {
         Some(widgets::modal_shell(
             "conn-rule",
             520.0,
-            520.0,
+            440.0,
             modal_title,
             Some((IconName::ShieldPlus, accent(cx))),
             move |window, cx| on_close(&(), window, cx),
@@ -2180,9 +2614,9 @@ struct ConnectionRuleTargets {
 impl ConnectionRuleTargets {
     fn from_row(row: &ConnectionRow) -> Self {
         let host_candidate = if !row.raw_host.trim().is_empty() {
-            row.raw_host.trim().to_string()
+            row.raw_host.trim().trim_end_matches('.').to_string()
         } else {
-            strip_port(row.host.trim())
+            strip_port(row.host.trim()).trim_end_matches('.').to_string()
         };
         let domain = (!host_candidate.is_empty()
             && !is_valid_ip(&host_candidate)
@@ -2264,17 +2698,9 @@ impl ConnectionRuleTargets {
             },
             "process" => {
                 if proc_mode == "name" {
-                    (
-                        "PROCESS-NAME",
-                        self.process_name
-                            .clone()
-                            .or_else(|| self.process_path.clone())
-                            .unwrap_or_default(),
-                    )
-                } else if let Some(path) = &self.process_path {
-                    ("PROCESS-PATH", path.clone())
-                } else {
                     ("PROCESS-NAME", self.process_name.clone().unwrap_or_default())
+                } else {
+                    ("PROCESS-PATH", self.process_path.clone().unwrap_or_default())
                 }
             }
             "source" => ("SRC-IP-CIDR", self.source_cidr.clone().unwrap_or_default()),
@@ -2333,22 +2759,41 @@ fn parse_cidr_rule(value: &str, is_source: bool) -> Option<(&'static str, String
     if cidr.is_empty() || cidr.contains('%') || has_forbidden_chars(cidr) {
         return None;
     }
-    let (ip_str, prefix_str) = cidr.split_once('/')?;
-    if prefix_str.contains('/') {
-        return None;
+    if let Some((ip_str, prefix_str)) = cidr.split_once('/') {
+        if prefix_str.contains('/') {
+            return None;
+        }
+        let ip_clean = ip_str
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(ip_str);
+        let ip: IpAddr = ip_clean.parse().ok()?;
+        let prefix: u8 = prefix_str.parse().ok()?;
+        return match ip {
+            IpAddr::V4(v4) if prefix <= 32 => {
+                let rtype = if is_source { "SRC-IP-CIDR" } else { "IP-CIDR" };
+                Some((rtype, format!("{v4}/{prefix}")))
+            }
+            IpAddr::V6(v6) if prefix <= 128 => {
+                let rtype = if is_source { "SRC-IP-CIDR" } else { "IP-CIDR6" };
+                Some((rtype, format!("{v6}/{prefix}")))
+            }
+            _ => None,
+        };
     }
-    let ip: IpAddr = ip_str.parse().ok()?;
-    let prefix: u8 = prefix_str.parse().ok()?;
-    match ip {
-        IpAddr::V4(_) if prefix <= 32 => {
+    let ip_clean = cidr
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(cidr);
+    match ip_clean.parse::<IpAddr>().ok()? {
+        IpAddr::V4(v4) => {
             let rtype = if is_source { "SRC-IP-CIDR" } else { "IP-CIDR" };
-            Some((rtype, cidr.to_string()))
+            Some((rtype, format!("{v4}/32")))
         }
-        IpAddr::V6(_) if prefix <= 128 => {
+        IpAddr::V6(v6) => {
             let rtype = if is_source { "SRC-IP-CIDR" } else { "IP-CIDR6" };
-            Some((rtype, cidr.to_string()))
+            Some((rtype, format!("{v6}/128")))
         }
-        _ => None,
     }
 }
 
@@ -2739,112 +3184,155 @@ fn relative_time(start: &str, en: bool) -> String {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct HeldConnection {
-    id: String,
-    host: String,
-    #[serde(default)]
-    raw_host: String,
-    process: String,
-    #[serde(default)]
-    process_path: String,
-    network: String,
-    kind: String,
-    rule: String,
-    #[serde(default)]
-    rule_payload: String,
-    chains: String,
-    upload: u64,
-    download: u64,
-    #[serde(default)]
-    upload_speed: u64,
-    #[serde(default)]
-    download_speed: u64,
-    source: String,
-    #[serde(default)]
-    source_ip: String,
-    #[serde(default)]
-    source_port: String,
-    destination: String,
-    #[serde(default)]
-    destination_ip: String,
-    #[serde(default)]
-    destination_port: String,
-    #[serde(default)]
-    remote_destination: String,
-    start: String,
-}
-
-impl From<&ConnectionRow> for HeldConnection {
-    fn from(row: &ConnectionRow) -> Self {
-        Self {
-            id: row.id.clone(),
-            host: row.host.clone(),
-            raw_host: row.raw_host.clone(),
-            process: row.process.clone(),
-            process_path: row.process_path.clone(),
-            network: row.network.clone(),
-            kind: row.kind.clone(),
-            rule: row.rule.clone(),
-            rule_payload: row.rule_payload.clone(),
-            chains: row.chains.clone(),
-            upload: row.upload,
-            download: row.download,
-            upload_speed: row.upload_speed,
-            download_speed: row.download_speed,
-            source: row.source.clone(),
-            source_ip: row.source_ip.clone(),
-            source_port: row.source_port.clone(),
-            destination: row.destination.clone(),
-            destination_ip: row.destination_ip.clone(),
-            destination_port: row.destination_port.clone(),
-            remote_destination: row.remote_destination.clone(),
-            start: row.start.clone(),
+fn select_connections(
+    rows: &[&ConnectionRow],
+    search: &TextSearch,
+    net_filter: &str,
+    table: bool,
+    sort_mark: &str,
+    order_mark: &str,
+) -> (usize, Vec<ConnectionRow>) {
+    let mut matched: Vec<&ConnectionRow> = if search.idle() && net_filter.is_empty() {
+        rows.to_vec()
+    } else {
+        rows.iter()
+            .copied()
+            .filter(|row| {
+                if !net_filter.is_empty() && !row.network.eq_ignore_ascii_case(net_filter) {
+                    return false;
+                }
+                if search.idle() {
+                    return true;
+                }
+                search.hit(&row.host)
+                    || search.hit(&row.raw_host)
+                    || search.hit(&row.destination)
+                    || search.hit(&row.process)
+                    || search.hit(&row.process_path)
+                    || search.hit(&row.source)
+                    || search.hit(&row.rule)
+                    || search.hit(&row.chains)
+                    || search.hit(&row.network)
+            })
+            .collect()
+    };
+    let total = matched.len();
+    if table {
+        sort_table_refs(&mut matched, sort_mark);
+    } else {
+        match order_mark {
+            "up" => matched.sort_by_key(|row| Reverse(row.upload)),
+            "down" => matched.sort_by_key(|row| Reverse(row.download)),
+            "dlSpeed" => matched.sort_by_key(|row| Reverse(row.download_speed)),
+            _ => matched.sort_by_cached_key(|row| Reverse(start_epoch(&row.start))),
         }
     }
+    let shown = matched.into_iter().take(300).cloned().collect();
+    (total, shown)
 }
 
-impl From<HeldConnection> for ConnectionRow {
-    fn from(row: HeldConnection) -> Self {
-        Self {
-            id: row.id,
-            host: row.host,
-            raw_host: row.raw_host,
-            process: row.process,
-            process_path: row.process_path,
-            network: row.network,
-            kind: row.kind,
-            rule: row.rule,
-            rule_payload: row.rule_payload,
-            chains: row.chains,
-            upload: row.upload,
-            download: row.download,
-            upload_speed: row.upload_speed,
-            download_speed: row.download_speed,
-            source: row.source,
-            source_ip: row.source_ip,
-            source_port: row.source_port,
-            destination: row.destination,
-            destination_ip: row.destination_ip,
-            destination_port: row.destination_port,
-            remote_destination: row.remote_destination,
-            start: row.start,
+fn sort_table_refs(rows: &mut [&ConnectionRow], raw: &str) {
+    let (field, desc) = if let Some(field) = raw.strip_prefix('-') {
+        (field, true)
+    } else {
+        (raw, false)
+    };
+    if field.is_empty() {
+        return;
+    }
+    match field {
+        "download" => {
+            if desc {
+                rows.sort_by_key(|row| Reverse(row.download));
+            } else {
+                rows.sort_by_key(|row| row.download);
+            }
         }
+        "upload" => {
+            if desc {
+                rows.sort_by_key(|row| Reverse(row.upload));
+            } else {
+                rows.sort_by_key(|row| row.upload);
+            }
+        }
+        "dlSpeed" => {
+            if desc {
+                rows.sort_by_key(|row| Reverse(row.download_speed));
+            } else {
+                rows.sort_by_key(|row| row.download_speed);
+            }
+        }
+        "ulSpeed" => {
+            if desc {
+                rows.sort_by_key(|row| Reverse(row.upload_speed));
+            } else {
+                rows.sort_by_key(|row| row.upload_speed);
+            }
+        }
+        "time" => {
+            if desc {
+                rows.sort_by_cached_key(|row| Reverse(start_epoch(&row.start)));
+            } else {
+                rows.sort_by_cached_key(|row| start_epoch(&row.start));
+            }
+        }
+        "chains" => {
+            if desc {
+                rows.sort_by_cached_key(|row| Reverse(display_chains(&row.chains)));
+            } else {
+                rows.sort_by_cached_key(|row| display_chains(&row.chains));
+            }
+        }
+        "type" => {
+            if desc {
+                rows.sort_by_cached_key(|row| Reverse(type_label(row)));
+            } else {
+                rows.sort_by_cached_key(|row| type_label(row));
+            }
+        }
+        "process" => rows.sort_by(|l, r| {
+            let ord = l.process.cmp(&r.process);
+            if desc { ord.reverse() } else { ord }
+        }),
+        "source" => rows.sort_by(|l, r| {
+            let ord = l.source.cmp(&r.source);
+            if desc { ord.reverse() } else { ord }
+        }),
+        "rule" => rows.sort_by(|l, r| {
+            let ord = l.rule.cmp(&r.rule);
+            if desc { ord.reverse() } else { ord }
+        }),
+        "remoteDestination" => rows.sort_by(|l, r| {
+            let ord = l.destination.cmp(&r.destination);
+            if desc { ord.reverse() } else { ord }
+        }),
+        _ => rows.sort_by(|l, r| {
+            let ord = l.host.cmp(&r.host);
+            if desc { ord.reverse() } else { ord }
+        }),
     }
 }
 
-fn encode_rows(rows: &[ConnectionRow]) -> String {
-    let held: Vec<HeldConnection> = rows.iter().map(HeldConnection::from).collect();
-    serde_json::to_string(&held).unwrap_or_default()
-}
-
-fn decode_rows(raw: &str) -> Vec<ConnectionRow> {
-    if raw.is_empty() {
-        return Vec::new();
+fn find_detail(
+    id: &str,
+    closed_tab: bool,
+    active: &[&ConnectionRow],
+    closed: &[&ConnectionRow],
+) -> Option<(ConnectionRow, bool)> {
+    if id.is_empty() {
+        return None;
     }
-    serde_json::from_str::<Vec<HeldConnection>>(raw)
-        .unwrap_or_default()
-        .into_iter()
-        .map(ConnectionRow::from)
-        .collect()
+    if closed_tab {
+        closed
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| ((*row).clone(), false))
+    } else if let Some(row) = active.iter().find(|row| row.id == id) {
+        Some(((*row).clone(), true))
+    } else {
+        closed
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| ((*row).clone(), false))
+    }
 }

@@ -1,4 +1,3 @@
-use std::io::Cursor;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -8,13 +7,14 @@ use reqwest::{Client, Method};
 use crate::store::Store;
 
 const DIR: &str = "clash-verge-rev-backup";
+const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 pub async fn upload(store: &Store) -> Result<Vec<String>> {
     let (name, bytes) = store.zip_backup()?;
     let client = client()?;
     let (root, user, pass) = creds(store)?;
     mkcol(&client, &root, &user, &pass).await?;
-    let url = format!("{root}/{DIR}/{name}");
+    let url = format!("{root}/{DIR}/{}", encode_segment(&file_name(&name)?));
     let response = client
         .put(url)
         .headers(auth(&user, &pass))
@@ -50,7 +50,7 @@ pub async fn delete(store: &Store, name: &str) -> Result<Vec<String>> {
     let client = client()?;
     let (root, user, pass) = creds(store)?;
     let response = client
-        .delete(format!("{root}/{DIR}/{}", file_name(name)?))
+        .delete(format!("{root}/{DIR}/{}", encode_segment(&file_name(name)?)))
         .headers(auth(&user, &pass))
         .send()
         .await
@@ -65,8 +65,8 @@ pub async fn restore(store: &Store, name: &str) -> Result<()> {
     let client = client()?;
     let (root, user, pass) = creds(store)?;
     let kept = store.load().verge;
-    let response = client
-        .get(format!("{root}/{DIR}/{}", file_name(name)?))
+    let mut response = client
+        .get(format!("{root}/{DIR}/{}", encode_segment(&file_name(name)?)))
         .headers(auth(&user, &pass))
         .send()
         .await
@@ -74,9 +74,17 @@ pub async fn restore(store: &Store, name: &str) -> Result<()> {
     if !response.status().is_success() {
         anyhow::bail!("下载 WebDAV 备份失败 {}", response.status());
     }
-    let bytes = response.bytes().await.context("下载 WebDAV 备份失败")?;
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).context("备份不是有效的压缩包")?;
-    archive.extract(&store.home).context("恢复备份失败")?;
+    if response.content_length().is_some_and(|len| len > MAX_DOWNLOAD_BYTES as u64) {
+        anyhow::bail!("WebDAV 备份体积超过 64 MiB 限制");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("下载 WebDAV 备份失败")? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+            anyhow::bail!("WebDAV 备份体积超过 64 MiB 限制");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    crate::store::extract_backup_zip(&bytes, &store.home)?;
     let _ = store.patch_verge("webdav_url", serde_yaml_ng::Value::String(kept.webdav_url));
     let _ = store.patch_verge("webdav_username", serde_yaml_ng::Value::String(kept.webdav_user));
     let _ = store.patch_verge("webdav_password", serde_yaml_ng::Value::String(kept.webdav_pass));
@@ -86,7 +94,6 @@ pub async fn restore(store: &Store, name: &str) -> Result<()> {
 fn client() -> Result<Client> {
     Client::builder()
         .timeout(Duration::from_secs(120))
-        .danger_accept_invalid_certs(true)
         .build()
         .context("创建 WebDAV 客户端失败")
 }
@@ -96,6 +103,12 @@ fn creds(store: &Store) -> Result<(String, String, String)> {
     let root = verge.webdav_url.trim().trim_end_matches('/').to_string();
     if root.is_empty() || verge.webdav_user.is_empty() {
         anyhow::bail!("请先保存 WebDAV 地址和账号");
+    }
+    let lower = root.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://"))
+        || root.chars().any(|ch| ch.is_control())
+    {
+        anyhow::bail!("WebDAV 地址仅支持 http:// 或 https://");
     }
     Ok((root, verge.webdav_user, verge.webdav_pass))
 }
@@ -127,33 +140,141 @@ async fn mkcol(client: &Client, root: &str, user: &str, pass: &str) -> Result<()
 }
 
 fn file_name(name: &str) -> Result<String> {
-    let name = name.trim().trim_matches('/');
-    let name = name.rsplit('/').next().unwrap_or(name);
-    if name.is_empty() || name.contains("..") || !name.ends_with(".zip") {
+    let name = name.trim();
+    if !valid_zip_name(name) {
         anyhow::bail!("备份文件名不正确");
     }
     Ok(name.to_string())
 }
 
+fn valid_zip_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.to_ascii_lowercase().ends_with(".zip")
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('?')
+        && !name.contains('#')
+        && !name.chars().any(|ch| ch.is_control())
+}
+
+fn encode_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_href_tag(tag: &str) -> bool {
+    let local = match tag.rsplit_once(':') {
+        Some((prefix, local)) => {
+            if prefix.is_empty()
+                || !prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return false;
+            }
+            local
+        }
+        None => tag,
+    };
+    local.eq_ignore_ascii_case("href")
+}
+
 fn zip_names(xml: &str) -> Vec<String> {
     let mut names = Vec::new();
-    let lower = xml.to_ascii_lowercase();
-    let mut rest = lower.as_str();
-    let raw = xml;
-    while let Some(start) = rest.find("<d:href>") .or_else(|| rest.find("<href>")) {
-        let tag = if rest[start..].starts_with("<d:href>") { "<d:href>" } else { "<href>" };
-        let close = if tag == "<d:href>" { "</d:href>" } else { "</href>" };
-        let from = start + tag.len();
-        let Some(end) = rest[from..].find(close) else { break; };
-        let offset = lower.len() - rest.len() + from;
-        let value = &raw[offset..offset + end];
-        if let Some(name) = value.rsplit('/').find(|item| item.to_ascii_lowercase().ends_with(".zip")) {
-            let name = name.to_string();
-            if !names.contains(&name) {
-                names.push(name);
+    let bytes = xml.as_bytes();
+    let mut pos = 0;
+    while let Some(rel_lt) = xml[pos..].find('<') {
+        let lt = pos + rel_lt;
+        let rest = &xml[lt + 1..];
+        if rest.starts_with("!--") {
+            if let Some(end) = rest.find("-->") {
+                pos = lt + 1 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with('?') || rest.starts_with('!') || rest.starts_with('/') {
+            pos = lt + 1;
+            continue;
+        }
+        let Some(rel_gt) = rest.find('>') else {
+            break;
+        };
+        let open_inner = &rest[..rel_gt];
+        let after_open = lt + 1 + rel_gt + 1;
+        if open_inner.trim_end().ends_with('/') {
+            pos = after_open;
+            continue;
+        }
+        let tag_end = open_inner
+            .find(|ch: char| ch.is_ascii_whitespace())
+            .unwrap_or(open_inner.len());
+        let open_tag = &open_inner[..tag_end];
+        if !is_href_tag(open_tag) {
+            pos = after_open;
+            continue;
+        }
+        // Scan forward for the matching closing tag `</open_tag>` (case-insensitive).
+        let mut search = after_open;
+        let mut found_close = None;
+        while let Some(rel_end) = xml[search..].find("</") {
+            let close_start = search + rel_end;
+            let after_slash = &xml[close_start + 2..];
+            let Some(rel_close_gt) = after_slash.find('>') else {
+                break;
+            };
+            let close_tag = after_slash[..rel_close_gt].trim();
+            if close_tag.eq_ignore_ascii_case(open_tag) || is_href_tag(close_tag) {
+                found_close = Some((close_start, close_start + 2 + rel_close_gt + 1));
+                break;
+            }
+            search = close_start + 2;
+        }
+        let Some((close_start, next_pos)) = found_close else {
+            break;
+        };
+        let value = xml[after_open..close_start].trim();
+        if !value.is_empty() && !value.ends_with('/') && !value.contains('?') && !value.contains('#') {
+            if let Some(segment) = value.rsplit('/').next() {
+                if let Some(decoded) = percent_decode(segment) {
+                    if valid_zip_name(&decoded) && !names.contains(&decoded) {
+                        names.push(decoded);
+                    }
+                }
             }
         }
-        rest = &rest[from + end + close.len()..];
+        pos = next_pos;
+        if pos >= bytes.len() {
+            break;
+        }
     }
     names.sort();
     names.reverse();

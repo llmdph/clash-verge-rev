@@ -77,7 +77,10 @@ impl VergeApp {
                     .small()
                     .icon(IconName::Feather)
                     .label(self.say("轻量模式", "Lite Mode"))
-                    .on_click(|_, _, _| crate::tray::enter_lightweight()),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.try_enter_lightweight();
+                        cx.notify();
+                    })),
             )
             .child(
                 Button::new("manual")
@@ -131,7 +134,11 @@ impl VergeApp {
                 String::new()
             } else {
                 let parsed = source_host(&profile.url);
-                if parsed.is_empty() { "local".into() } else { parsed }
+                if parsed.is_empty() {
+                    self.say("本地", "Local").to_string()
+                } else {
+                    parsed
+                }
             };
             let home = profile.home.clone();
             let used = profile.upload.saturating_add(profile.download);
@@ -377,7 +384,7 @@ impl VergeApp {
                         .text_sm()
                         .font_semibold()
                         .text_color(ink(cx))
-                        .child(format!("{} {}", self.say("导入", "Import"), self.say("订阅", "Profiles"))),
+                        .child(self.say("导入订阅", "Import Profile")),
                 )
                 .child(
                     div()
@@ -722,7 +729,7 @@ impl VergeApp {
                     ),
             )
             .when(has_now && !direct, |row| {
-                let color = delay_color(delay);
+                let color = delay_color(delay, cx);
                 row.child(
                     h_flex()
                         .id("home-hero-delay-pill")
@@ -940,7 +947,8 @@ impl VergeApp {
             .try_global::<HomePickState>()
             .and_then(|state| state.bounds.get(menu).copied())
             .map(|bounds| bounds.size.width)
-            .filter(|width| *width > px(80.) && *width < px(640.))
+            .filter(|width| *width > px(80.))
+            .map(|width| width.min(px(640.)))
             .unwrap_or(px(280.));
 
         let trigger = h_flex()
@@ -958,7 +966,7 @@ impl VergeApp {
             .when(!disabled, |el| el.cursor_pointer().hover(|s| s.bg(hover_bg(cx))))
             .child(
                 div()
-                    .w(px(62.))
+                    .w(px(76.))
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(muted(cx))
@@ -989,7 +997,7 @@ impl VergeApp {
             })
             .when_some(delay_pill, |row, delay| {
                 let testing = self.testing(current);
-                let color = delay_color(delay);
+                let color = delay_color(delay, cx);
                 row.child(
                     div()
                         .flex_shrink_0()
@@ -1135,7 +1143,7 @@ impl VergeApp {
                         )
                     })
                     .when(show_delay, |row| {
-                        let color = delay_color(delay);
+                        let color = delay_color(delay, cx);
                         row.child(
                             h_flex()
                                 .flex_shrink_0()
@@ -1388,12 +1396,11 @@ impl VergeApp {
         let id_owned = id.to_string();
         let gear_key = id.to_string();
         let service = self.snap.service_running;
-        let installed = self.snap.service_installed;
-        let uninstall_label = self.say("卸载服务", "Uninstall Service").to_string();
         let dot_color = if on { success_color() } else { subtle(cx) };
 
         h_flex()
             .w_full()
+            .min_w(px(0.))
             .items_center()
             .justify_between()
             .gap_2()
@@ -1437,10 +1444,14 @@ impl VergeApp {
                             .gap(px(2.))
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w(px(0.))
                                     .items_center()
                                     .gap(px(6.))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.))
                                             .text_sm()
                                             .font_semibold()
                                             .text_ellipsis()
@@ -1456,8 +1467,10 @@ impl VergeApp {
                             .when(!desc.is_empty(), |col| {
                                 col.child(
                                     div()
+                                        .w_full()
+                                        .min_w(px(0.))
                                         .text_size(px(11.))
-                                        .text_color(warning_color())
+                                        .text_color(widgets::warning_text(cx))
                                         .text_ellipsis()
                                         .child(desc.to_string()),
                                 )
@@ -1500,19 +1513,6 @@ impl VergeApp {
                                 }),
                             ),
                     )
-                    .when(id_owned == "tun" && installed, |row| {
-                        row.child(
-                            Button::new("home-uninstall-service")
-                                .xsmall()
-                                .ghost()
-                                .loading(self.busy("service"))
-                                .label(uninstall_label.clone())
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.request("service", Cmd::UninstallService);
-                                    cx.notify();
-                                })),
-                        )
-                    })
                     .child(if id_owned == "system" {
                         let busy = self.busy("sysproxy");
                         self.hold(
@@ -1835,7 +1835,7 @@ impl VergeApp {
             Some(modal_shell(
                 "net-system",
                 460.0,
-                500.0,
+                450.0,
                 self.say("系统代理设置", "System Proxy Settings"),
                 Some((IconName::Monitor, accent(cx))),
                 move |window, cx| on_close(&(), window, cx),
@@ -1892,6 +1892,7 @@ impl VergeApp {
                 self.say("虚拟网卡已关闭", "TUN interface is off")
             };
 
+            let installed = self.snap.service_installed;
             let body = v_flex()
                 .w_full()
                 .gap_3()
@@ -1900,6 +1901,7 @@ impl VergeApp {
                         .w_full()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .px(px(10.))
                         .py(px(8.))
                         .rounded(px(8.))
@@ -1908,6 +1910,8 @@ impl VergeApp {
                         .border_color(line(cx))
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .items_center()
                                 .gap_2()
                                 .child(motion::pulsing_dot(
@@ -1915,8 +1919,42 @@ impl VergeApp {
                                     status_color,
                                     running && self.snap.verge.tun,
                                 ))
-                                .child(div().text_xs().text_color(ink(cx)).child(status_text)),
-                        ),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .text_color(ink(cx))
+                                        .child(status_text),
+                                ),
+                        )
+                        .when(!running, |row| {
+                            row.child(
+                                Button::new("home-install-service")
+                                    .xsmall()
+                                    .ghost()
+                                    .loading(self.busy("service"))
+                                    .label(self.say("安装服务", "Install Service"))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.request("service", Cmd::InstallService);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(installed, |row| {
+                            row.child(
+                                Button::new("home-uninstall-service")
+                                    .xsmall()
+                                    .ghost()
+                                    .loading(self.busy("service"))
+                                    .label(self.say("卸载服务", "Uninstall Service"))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.request("service", Cmd::UninstallService);
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 )
                 .child(
                     v_flex()
@@ -2121,31 +2159,19 @@ impl VergeApp {
                             app.set_mark("tun-redirect", "0");
                             app.set_mark("tun-detect", "1");
                             app.set_mark("tun-strict", "0");
-                            let defaults = TunView {
-                                device: default_device.into(),
-                                ..TunView::default()
-                            };
-                            app.request("tun-save", Cmd::SaveTun(defaults));
-                            app.toast(true, app.say("已重置 TUN 默认设置", "TUN settings reset to defaults"));
+                            app.toast(
+                                true,
+                                app.say(
+                                    "已恢复默认参数，点击保存以生效",
+                                    "Defaults loaded — click Save to apply",
+                                ),
+                            );
                             cx.notify();
                         })),
                 )
                 .child(
                     h_flex()
                         .gap_2()
-                        .when(!running, |row| {
-                            row.child(
-                                Button::new("home-install-service")
-                                    .small()
-                                    .ghost()
-                                    .loading(self.busy("service"))
-                                    .label(self.say("安装服务", "Install Service"))
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        app.request("service", Cmd::InstallService);
-                                        cx.notify();
-                                    })),
-                            )
-                        })
                         .child(
                             Button::new("cancel-tun")
                                 .small()
@@ -2240,7 +2266,7 @@ impl VergeApp {
             Some(modal_shell(
                 "net-tun",
                 480.0,
-                520.0,
+                450.0,
                 self.say("虚拟网卡设置", "TUN Mode Settings"),
                 Some((IconName::EthernetPort, success_color())),
                 move |window, cx| on_close(&(), window, cx),
@@ -2780,7 +2806,7 @@ impl VergeApp {
                     )
                 } else if let Some(text) = result {
                     let parsed = parse_site_delay(&text);
-                    let color = delay_color(parsed);
+                    let color = delay_color(parsed, cx);
                     let display = localize_site_result(&text, english);
                     div()
                         .px(px(6.))
@@ -2806,7 +2832,8 @@ impl VergeApp {
 
                 v_flex()
                     .id(SharedString::from(format!("home-site-tile-{uid}")))
-                    .w(px(104.))
+                    .flex_1()
+                    .min_w(px(96.))
                     .min_h(px(84.))
                     .overflow_hidden()
                     .items_center()
@@ -2836,7 +2863,7 @@ impl VergeApp {
                             cx.notify();
                         }),
                     )
-                    .child(test_icon_view(&icon).unwrap_or_else(|| {
+                    .child(test_icon_view(&icon, cx).unwrap_or_else(|| {
                         div()
                             .w(px(24.))
                             .h(px(24.))
@@ -2926,10 +2953,12 @@ impl VergeApp {
                     .child(
                         h_flex()
                             .w_full()
+                            .min_w(px(0.))
                             .gap_2()
                             .child(
                                 v_flex()
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .gap_1()
                                     .child(
                                         div()
@@ -2942,6 +2971,7 @@ impl VergeApp {
                             .child(
                                 v_flex()
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .gap_1()
                                     .child(
                                         div()
@@ -3112,18 +3142,26 @@ impl VergeApp {
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .child(skeleton_line(130.0, 18.0))
-                        .child(skeleton_line(34.0, 18.0)),
+                        .child(skeleton_line("ip-skel-country", 130.0, 18.0))
+                        .child(skeleton_line("ip-skel-code", 34.0, 18.0)),
                 )
-                .child(skeleton_line(240.0, 30.0))
-                .children((0..5).map(|_| {
+                .child(skeleton_line("ip-skel-addr", 240.0, 30.0))
+                .children((0..5).map(|idx| {
                     h_flex()
                         .w_full()
                         .h(px(24.))
                         .items_center()
                         .justify_between()
-                        .child(skeleton_line(56.0, 12.0))
-                        .child(skeleton_line(128.0, 12.0))
+                        .child(skeleton_line(
+                            SharedString::from(format!("ip-skel-k-{idx}")),
+                            56.0,
+                            12.0,
+                        ))
+                        .child(skeleton_line(
+                            SharedString::from(format!("ip-skel-v-{idx}")),
+                            128.0,
+                            12.0,
+                        ))
                 }))
                 .into_any_element()
         } else {
@@ -3159,7 +3197,7 @@ impl VergeApp {
                 .map(|item| item.asn.trim().to_string())
                 .unwrap_or_default();
             let asn = if asn_raw.is_empty() {
-                "N/A".into()
+                self.say("暂无", "N/A").to_string()
             } else if asn_raw.to_ascii_uppercase().starts_with("AS") {
                 asn_raw
             } else {
@@ -3312,6 +3350,7 @@ impl VergeApp {
                 .child(
                     h_flex()
                         .w_full()
+                        .min_w(px(0.))
                         .items_center()
                         .justify_between()
                         .gap_2()
@@ -3325,13 +3364,19 @@ impl VergeApp {
                                 .text_size(px(11.))
                                 .text_color(subtle(cx))
                                 .text_ellipsis()
-                                .child(coords.unwrap_or_else(|| auto_name.to_string())),
+                                .child(coords.unwrap_or_default()),
                         )
                         .child(
                             h_flex()
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(muted(cx))
+                                        .child(auto_name),
+                                )
                                 .when(auto, |row| {
                                     row.child(proto_badge(auto_text.clone(), cx))
                                 })
@@ -3427,7 +3472,7 @@ impl VergeApp {
         };
         let can_install = self.snap.core_ok && !self.snap.service_running;
         let launch_busy = self.busy("autolaunch");
-        let launch_color = if launch { success_color() } else { muted(cx) };
+        let launch_color = if launch { widgets::success_text(cx) } else { muted(cx) };
         let checking_update = self.update_busy || self.busy("check-update");
         let last_check = if self.snap.last_check.trim().is_empty() {
             "—".to_string()
@@ -3448,6 +3493,7 @@ impl VergeApp {
 
         let body = v_flex()
             .w_full()
+            .min_w(px(0.))
             .gap(px(4.))
             .child(kv(
                 cx,
@@ -3457,14 +3503,22 @@ impl VergeApp {
             .child(
                 h_flex()
                     .w_full()
+                    .min_w(px(0.))
                     .min_h(px(28.))
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().text_xs().text_color(muted(cx)).child(self.say("开机自启", "Auto Launch")))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(muted(cx))
+                            .child(self.say("开机自启", "Auto Launch")),
+                    )
                     .child(
                         h_flex()
                             .id("home-autolaunch-pill")
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1()
                             .px(px(8.))
@@ -3503,29 +3557,47 @@ impl VergeApp {
                 h_flex()
                     .id("home-running-mode-row")
                     .w_full()
+                    .min_w(px(0.))
                     .min_h(px(28.))
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .rounded(px(6.))
-                    .when(can_install, |row| {
-                        row.cursor_pointer()
-                            .hover(|s| s.bg(hover_bg(cx)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|app, _, _, cx| {
-                                    app.request("service", Cmd::InstallService);
-                                    cx.notify();
-                                }),
-                            )
-                    })
-                    .child(div().text_xs().text_color(muted(cx)).child(self.say("运行模式", "Running Mode")))
-                    .child(status_pill(mode_label, mode_color)),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(muted(cx))
+                            .child(self.say("运行模式", "Running Mode")),
+                    )
+                    .child(
+                        h_flex()
+                            .min_w(px(0.))
+                            .flex_wrap()
+                            .justify_end()
+                            .items_center()
+                            .gap_1()
+                            .when(can_install, |row| {
+                                row.child(
+                                    Button::new("home-sys-install-service")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Shield)
+                                        .loading(self.busy("service"))
+                                        .label(self.say("安装服务", "Install Service"))
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            app.request("service", Cmd::InstallService);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(status_pill(mode_label, mode_color)),
+                    ),
             )
             .child(
                 h_flex()
                     .id("home-check-update-row")
                     .w_full()
+                    .min_w(px(0.))
                     .min_h(px(28.))
                     .items_center()
                     .justify_between()
@@ -3542,6 +3614,7 @@ impl VergeApp {
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(5.))
                             .child(if checking_update {
@@ -3565,6 +3638,10 @@ impl VergeApp {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_right()
+                            .text_ellipsis()
                             .text_xs()
                             .font_medium()
                             .text_color(ink(cx))
@@ -4237,7 +4314,7 @@ fn valid_ipv6(text: &str) -> bool {
         .all(|group| (1..=4).contains(&group.len()) && group.chars().all(|ch| ch.is_ascii_hexdigit()))
 }
 
-fn test_icon_view(icon: &str) -> Option<AnyElement> {
+fn test_icon_view(icon: &str, cx: &gpui_kit::App) -> Option<AnyElement> {
     let icon = icon.trim();
     if icon.is_empty() {
         return None;
@@ -4249,7 +4326,12 @@ fn test_icon_view(icon: &str) -> Option<AnyElement> {
     };
     if let Some(asset) = asset {
         let picture = if asset.ends_with(".svg") {
-            gpui_kit::svg().path(asset).w(px(22.)).h(px(22.)).into_any_element()
+            gpui_kit::svg()
+                .path(asset)
+                .w(px(22.))
+                .h(px(22.))
+                .text_color(ink(cx))
+                .into_any_element()
         } else {
             gpui_kit::img(asset).w(px(22.)).h(px(22.)).into_any_element()
         };

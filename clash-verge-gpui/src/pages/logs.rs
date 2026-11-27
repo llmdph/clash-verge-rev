@@ -1,22 +1,24 @@
+use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::{Mutex, OnceLock};
 
-use crate::app::VergeApp;
-use crate::model::DirKind;
+use crate::app::{VergeApp, set_input};
+use crate::model::{DirKind, LogLine};
 use crate::motion;
 use crate::style::*;
 use crate::widgets::{
     self, card_bg, danger_color, dark, hover_bg, info_color, ink, line, muted, page_frame_fixed,
-    status_pill, success_color, warning_color, well_bg,
+    status_pill, subtle, success_color, warning_color, well_bg,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, Context, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    AnyElement, App, ClipboardItem, Context, HighlightStyle, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     StyledText, div, px, rgb,
 };
 
@@ -27,50 +29,88 @@ const MONO_FONT: &str = "Menlo";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const MONO_FONT: &str = "monospace";
 
+// Independent frozen log snapshot so pausing holds steady even after the 400-line ring buffer rotates.
+static FROZEN_LOGS: OnceLock<Mutex<Vec<LogLine>>> = OnceLock::new();
+
+fn freeze_logs(logs: &VecDeque<LogLine>) {
+    let lock = FROZEN_LOGS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = lock.lock() {
+        guard.clear();
+        guard.extend(logs.iter().cloned());
+    }
+}
+
+fn clear_frozen_logs() {
+    if let Some(lock) = FROZEN_LOGS.get() {
+        if let Ok(mut guard) = lock.lock() {
+            guard.clear();
+        }
+    }
+}
+
+fn filter_frozen_logs(
+    filter: &str,
+    search_re: Option<&regex::Regex>,
+    invalid_regex: bool,
+) -> (bool, Vec<LogLine>) {
+    let lock = FROZEN_LOGS.get_or_init(|| Mutex::new(Vec::new()));
+    let Ok(guard) = lock.lock() else {
+        return (true, Vec::new());
+    };
+    let source_empty = guard.is_empty();
+    let rows = guard
+        .iter()
+        .filter(|entry| log_entry_matches(entry, filter, search_re, invalid_regex))
+        .cloned()
+        .collect();
+    (source_empty, rows)
+}
+
 impl VergeApp {
     pub(crate) fn logs_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let paused = self.marked("log-paused");
         let descending = self.mark_text("log-order") == "desc";
         let filter = self.mark_text("log-filter");
-        let search = self.text_search("log", &self.log_query);
         let case_sensitive = self.marked("log-case");
         let whole_word = self.marked("log-word");
         let use_regex = self.marked("log-regex");
-        let highlight_re = build_highlight_regex(&self.log_query, case_sensitive, whole_word, use_regex);
+        let (search_re, invalid_regex) =
+            compile_log_regex(&self.log_query, case_sensitive, whole_word, use_regex);
 
-        let end = if paused {
-            self.mark_text("log-freeze-len")
-                .parse::<usize>()
-                .unwrap_or(self.logs.len())
-                .min(self.logs.len())
+        let (source_empty, mut rows) = if paused {
+            filter_frozen_logs(&filter, search_re.as_ref(), invalid_regex)
         } else {
-            self.logs.len()
+            let empty = self.logs.is_empty();
+            let filtered = self
+                .logs
+                .iter()
+                .filter(|entry| log_entry_matches(entry, &filter, search_re.as_ref(), invalid_regex))
+                .cloned()
+                .collect::<Vec<_>>();
+            (empty, filtered)
         };
 
-        let mut rows = self
-            .logs
-            .iter()
-            .take(end)
-            .filter(|entry| {
-                let text_ok = search.hit(&entry.payload) || search.hit(&entry.level);
-                text_ok && log_visible(&entry.level, &filter)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let shown = rows.len();
+        let tail_sig = match (rows.first(), rows.last()) {
+            (Some(first), Some(last)) => format!(
+                "{shown}|{}|{}|{}|{}",
+                first.level, first.payload, last.level, last.payload
+            ),
+            _ => "0".to_string(),
+        };
         if descending {
             rows.reverse();
         }
 
         let handle = log_scroll();
-        let shown = rows.len();
         let near = log_near_bottom(&handle);
         self.set_mark("log-stick", if near { "1" } else { "0" });
-        let seen = self.mark_text("log-seen").parse::<usize>().ok();
+        let prev_sig = self.mark_text("log-seen");
         let was_desc = self.mark_text("log-order-seen") == "1";
-        if !descending && self.marked("log-stick") && (seen != Some(shown) || was_desc) {
+        if !descending && self.marked("log-stick") && (prev_sig != tail_sig || was_desc) {
             handle.scroll_to_bottom();
         }
-        self.set_mark("log-seen", shown.to_string());
+        self.set_mark("log-seen", tail_sig);
         self.set_mark("log-order-seen", if descending { "1" } else { "0" });
 
         let pause_label = if paused {
@@ -95,6 +135,8 @@ impl VergeApp {
 
         let live_badge = if paused {
             status_pill(self.say("已暂停", "Paused"), warning_color())
+        } else if !self.snap.core_ok {
+            status_pill(self.say("服务已停止", "Stopped"), danger_color())
         } else {
             h_flex()
                 .px(px(9.))
@@ -123,9 +165,9 @@ impl VergeApp {
             .child(pause_btn.on_click(cx.listener(|this, _, _, cx| {
                 if this.marked("log-paused") {
                     this.set_mark("log-paused", "0");
-                    this.set_mark("log-freeze-len", "");
+                    clear_frozen_logs();
                 } else {
-                    this.set_mark("log-freeze-len", this.logs.len().to_string());
+                    freeze_logs(&this.logs);
                     this.set_mark("log-paused", "1");
                 }
                 cx.notify();
@@ -159,7 +201,7 @@ impl VergeApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.logs.clear();
                         if this.marked("log-paused") {
-                            this.set_mark("log-freeze-len", "0");
+                            clear_frozen_logs();
                         }
                         cx.notify();
                     })),
@@ -206,7 +248,8 @@ impl VergeApp {
             }),
         );
 
-        let tools = self.search_tools("log", cx);
+        let has_query = !self.log_query.is_empty();
+        let tools = self.log_search_tools(invalid_regex, cx);
         let toolbar = h_flex()
             .w_full()
             .flex_none()
@@ -215,10 +258,25 @@ impl VergeApp {
             .flex_wrap()
             .child(level_tabs)
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(180.))
-                    .child(Input::new(&self.log_input).small()),
+                div().flex_1().min_w(px(180.)).child(
+                    Input::new(&self.log_input)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).xsmall().text_color(subtle(cx)))
+                        .when(has_query, |input| {
+                            input.suffix(
+                                Button::new("log-search-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::X)
+                                    .tooltip(self.say("清空搜索", "Clear search"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        set_input(&this.log_input, "", window, cx);
+                                        this.log_query.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                ),
             )
             .child(tools);
 
@@ -232,12 +290,12 @@ impl VergeApp {
                 .child(widgets::empty_state(
                     cx,
                     IconName::ScrollText,
-                    if self.logs.is_empty() {
+                    if source_empty {
                         self.say("暂无日志", "No Logs Yet")
                     } else {
                         self.say("没有匹配的日志", "No Matching Logs")
                     },
-                    if self.logs.is_empty() {
+                    if source_empty {
                         self.say(
                             "代理核心产生的实时日志将自动流式展示在此处",
                             "Live logs emitted by the proxy core will stream here automatically.",
@@ -281,16 +339,11 @@ impl VergeApp {
                         .border_color(line(cx).opacity(0.6))
                         .cursor_pointer()
                         .hover(|s| s.bg(hover_bg(cx)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_line.clone(),
-                                ));
-                                this.toast(true, this.say("已复制日志", "Log line copied"));
-                                cx.notify();
-                            }),
-                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_line.clone()));
+                            this.toast(true, this.say("已复制日志", "Log line copied"));
+                            cx.notify();
+                        }))
                         .child(
                             div()
                                 .w(px(58.))
@@ -307,7 +360,7 @@ impl VergeApp {
                                 .text_size(px(10.))
                                 .font_semibold()
                                 .text_color(color)
-                                .child(highlighted(&name, highlight_re.as_ref(), cx)),
+                                .child(highlighted(&name, search_re.as_ref(), cx)),
                         )
                         .child(
                             div()
@@ -317,7 +370,7 @@ impl VergeApp {
                                 .text_xs()
                                 .text_color(ink(cx))
                                 .whitespace_normal()
-                                .child(highlighted(&entry.payload, highlight_re.as_ref(), cx)),
+                                .child(highlighted(&entry.payload, search_re.as_ref(), cx)),
                         )
                 }))
                 .into_any_element()
@@ -356,6 +409,39 @@ impl VergeApp {
 
         page_frame_fixed(cx, self.say("日志", "Logs"), actions, body)
     }
+
+    fn log_search_tools(&mut self, invalid: bool, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = h_flex().gap_1().items_center();
+        for (flag, zh, en) in [("case", "Aa", "Aa"), ("word", "全字", "Word"), ("regex", ".*", ".*")]
+        {
+            let on = self.marked(&format!("log-{flag}"));
+            let key = format!("log-{flag}");
+            let label = self.say(zh, en).to_string();
+            let tip = match flag {
+                "case" => self.say("区分大小写", "Match Case"),
+                "word" => self.say("全字匹配", "Match Whole Word"),
+                _ => self.say("正则表达式", "Use Regular Expression"),
+            };
+            let mut button = Button::new(SharedString::from(format!("search-log-{flag}")))
+                .xsmall()
+                .tooltip(tip)
+                .label(SharedString::from(label));
+            button = if on { button.primary() } else { button.ghost() };
+            row = row.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_mark(&key);
+                cx.notify();
+            })));
+        }
+        if invalid {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(danger_color())
+                    .child(self.say("无效正则", "Invalid regex")),
+            );
+        }
+        row.into_any_element()
+    }
 }
 
 fn log_scroll() -> ScrollHandle {
@@ -369,45 +455,74 @@ fn log_near_bottom(handle: &ScrollHandle) -> bool {
     handle.max_offset().y + handle.offset().y <= px(20.)
 }
 
+fn log_level_label(level: &str) -> String {
+    let raw = level.to_ascii_lowercase();
+    if raw.contains("err") {
+        "ERROR".into()
+    } else if raw.contains("warn") {
+        "WARN".into()
+    } else if raw.contains("info") || raw == "inf" {
+        "INFO".into()
+    } else if raw.contains("debug") {
+        "DEBUG".into()
+    } else if raw.is_empty() {
+        "LOG".into()
+    } else {
+        level.to_ascii_uppercase()
+    }
+}
+
 fn log_visible(level: &str, filter: &str) -> bool {
     if filter.is_empty() || filter == "all" {
         return true;
     }
-    let level = level.to_ascii_lowercase();
+    let label = log_level_label(level);
+    let raw = level.to_ascii_lowercase();
     match filter {
-        "debug" => level.contains("debug"),
-        "info" => level.contains("info") || level == "inf",
-        "warn" => level.contains("warn"),
-        "error" | "err" => level.contains("err"),
+        "debug" => label == "DEBUG" || raw.contains("debug"),
+        "info" => label == "INFO" || raw.contains("info") || raw == "inf",
+        "warn" => label == "WARN" || raw.contains("warn"),
+        "error" | "err" => label == "ERROR" || raw.contains("err"),
         _ => true,
     }
 }
 
-fn log_paint(level: &str, cx: &Context<VergeApp>) -> (String, Hsla) {
-    let raw = level.to_ascii_lowercase();
-    if raw.contains("err") {
-        ("ERROR".into(), danger_color())
-    } else if raw.contains("warn") {
-        ("WARN".into(), warning_color())
-    } else if raw.contains("info") || raw == "inf" {
-        ("INFO".into(), info_color())
-    } else if raw.contains("debug") {
-        ("DEBUG".into(), muted(cx))
-    } else if raw.is_empty() {
-        ("LOG".into(), muted(cx))
-    } else {
-        (level.to_ascii_uppercase(), muted(cx))
+fn log_entry_matches(
+    entry: &LogLine,
+    filter: &str,
+    search_re: Option<&regex::Regex>,
+    invalid_regex: bool,
+) -> bool {
+    if invalid_regex || !log_visible(&entry.level, filter) {
+        return false;
     }
+    let Some(re) = search_re else {
+        return true;
+    };
+    re.is_match(&entry.payload)
+        || re.is_match(&entry.level)
+        || re.is_match(&log_level_label(&entry.level))
 }
 
-fn build_highlight_regex(
+fn log_paint(level: &str, cx: &Context<VergeApp>) -> (String, Hsla) {
+    let label = log_level_label(level);
+    let color = match label.as_str() {
+        "ERROR" => danger_color(),
+        "WARN" => warning_color(),
+        "INFO" => info_color(),
+        _ => muted(cx),
+    };
+    (label, color)
+}
+
+fn compile_log_regex(
     query: &str,
     case_sensitive: bool,
     whole_word: bool,
     use_regex: bool,
-) -> Option<regex::Regex> {
+) -> (Option<regex::Regex>, bool) {
     if query.is_empty() {
-        return None;
+        return (None, false);
     }
     let pattern = if use_regex {
         query.to_string()
@@ -416,10 +531,13 @@ fn build_highlight_regex(
     } else {
         regex::escape(query)
     };
-    regex::RegexBuilder::new(&pattern)
+    match regex::RegexBuilder::new(&pattern)
         .case_insensitive(!case_sensitive)
         .build()
-        .ok()
+    {
+        Ok(re) => (Some(re), false),
+        Err(_) => (None, true),
+    }
 }
 
 fn highlighted(text: &str, re: Option<&regex::Regex>, cx: &App) -> StyledText {

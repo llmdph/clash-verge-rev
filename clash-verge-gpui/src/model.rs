@@ -106,22 +106,6 @@ impl Default for HomeCards {
     }
 }
 
-impl HomeCards {
-    pub fn pairs(&self) -> [(&'static str, &'static str, bool); 9] {
-        [
-            ("profile", "订阅卡", self.profile),
-            ("proxy", "当前代理卡", self.proxy),
-            ("network", "网络设置卡", self.network),
-            ("mode", "代理模式卡", self.mode),
-            ("traffic", "流量统计卡", self.traffic),
-            ("test", "网站测试卡", self.test),
-            ("ip", "IP 信息卡", self.ip),
-            ("clashinfo", "Clash 信息卡", self.clashinfo),
-            ("systeminfo", "系统信息卡", self.systeminfo),
-        ]
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct ThemeSetting {
     pub primary_color: String,

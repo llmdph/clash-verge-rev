@@ -12,11 +12,12 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement,
-    SharedString, Window, div, px, rgb,
+    SharedString, StatefulInteractiveElement as _, Window, div, px, rgb,
 };
 
 impl VergeApp {
@@ -195,6 +196,7 @@ impl VergeApp {
 
         h_flex()
             .w_full()
+            .min_w(px(0.))
             .flex_none()
             .flex_wrap()
             .items_center()
@@ -209,10 +211,18 @@ impl VergeApp {
             .when(!dark(cx), |s| s.shadow_xs())
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w(px(200.))
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(220.)).child(Input::new(&self.proxy_input).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .max_w(px(240.))
+                            .child(Input::new(&self.proxy_input).small()),
+                    )
                     .child(self.search_tools("proxy", cx)),
             )
             .child(right)
@@ -515,6 +525,7 @@ impl VergeApp {
                 row.child(
                     v_flex()
                         .h_full()
+                        .min_h(px(0.))
                         .flex_shrink_0()
                         .justify_center()
                         .child(self.letter_nav(names, cx)),
@@ -668,51 +679,62 @@ impl VergeApp {
 
     fn letter_nav(&mut self, names: Vec<String>, cx: &mut Context<Self>) -> AnyElement {
         let current = self.mark_text("proxy-jump");
-        v_flex()
-            .py(px(6.))
-            .px(px(3.))
-            .gap(px(2.))
-            .items_center()
+        div()
+            .max_h_full()
+            .min_h(px(0.))
             .rounded(px(999.))
             .bg(well_bg(cx))
             .border_1()
             .border_color(line(cx))
-            .max_h_full()
             .overflow_hidden()
-            .children(names.into_iter().enumerate().map(|(idx, name)| {
-                let letter = name.chars().next().unwrap_or('#').to_string();
-                let selected = current == name;
-                let value = name;
-                div()
-                    .id(SharedString::from(format!("nav-letter-{idx}")))
-                    .w(px(22.))
-                    .h(px(20.))
-                    .rounded(px(999.))
-                    .flex()
+            .child(
+                v_flex()
+                    .max_h_full()
+                    .min_h(px(0.))
+                    .py(px(6.))
+                    .px(px(3.))
+                    .gap(px(2.))
                     .items_center()
-                    .justify_center()
-                    .text_size(px(11.))
-                    .font_semibold()
-                    .cursor_pointer()
-                    .when(selected, |s| s.bg(accent(cx)).text_color(rgb(0xFFFFFF)))
-                    .when(!selected, |s| {
-                        s.text_color(muted(cx))
-                            .hover(|h| h.bg(hover_bg(cx)).text_color(ink(cx)))
-                    })
-                    .child(letter)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            if this.mark_text("proxy-jump") == value {
-                                this.set_mark("proxy-jump", "");
-                            } else {
-                                this.set_mark("proxy-jump", value.clone());
-                                this.set_mark(format!("open-proxy-{value}"), "1");
-                            }
-                            cx.notify();
-                        }),
-                    )
-            }))
+                    .overflow_y_scrollbar()
+                    .id("proxy-letter-nav")
+                    .children(names.into_iter().enumerate().map(|(idx, name)| {
+                        let letter = name.chars().next().unwrap_or('#').to_string();
+                        let selected = current == name;
+                        let tip = SharedString::from(name.clone());
+                        let value = name;
+                        div()
+                            .id(SharedString::from(format!("nav-letter-{idx}")))
+                            .w(px(22.))
+                            .h(px(20.))
+                            .flex_shrink_0()
+                            .rounded(px(999.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .font_semibold()
+                            .cursor_pointer()
+                            .when(selected, |s| s.bg(accent(cx)).text_color(rgb(0xFFFFFF)))
+                            .when(!selected, |s| {
+                                s.text_color(muted(cx))
+                                    .hover(|h| h.bg(hover_bg(cx)).text_color(ink(cx)))
+                            })
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(letter)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.mark_text("proxy-jump") == value {
+                                        this.set_mark("proxy-jump", "");
+                                    } else {
+                                        this.set_mark("proxy-jump", value.clone());
+                                        this.set_mark(format!("open-proxy-{value}"), "1");
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                    })),
+            )
             .into_any_element()
     }
 
@@ -1166,6 +1188,7 @@ impl VergeApp {
         self.proxy_head_profile = uid.clone();
         self.proxy_heads = crate::store::load_proxy_heads(&uid);
         self.filter_inputs.clear();
+        self.latency_inputs.clear();
     }
 
     fn group_head(&self, group: &str) -> ProxyHeadState {
@@ -1181,14 +1204,13 @@ impl VergeApp {
 
     fn group_sort_button(
         &mut self,
-        index: usize,
         group: &str,
         mode: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let group_name = group.to_string();
         let active = !mode.is_empty() && mode != "default";
-        let mut btn = Button::new(SharedString::from(format!("sort-group-{index}")))
+        let mut btn = Button::new(SharedString::from(format!("sort-group-{group}")))
             .xsmall()
             .icon(sort_icon(mode))
             .tooltip(sort_label(self, mode));
@@ -1201,7 +1223,6 @@ impl VergeApp {
 
     fn group_flag_button(
         &mut self,
-        index: usize,
         group: &str,
         kind: &str,
         on: bool,
@@ -1211,7 +1232,7 @@ impl VergeApp {
     ) -> impl IntoElement {
         let group_name = group.to_string();
         let kind_name = kind.to_string();
-        let mut button = Button::new(SharedString::from(format!("head-{kind}-{index}")))
+        let mut button = Button::new(SharedString::from(format!("head-{kind}-{group}")))
             .xsmall()
             .icon(icon)
             .tooltip(tip.to_string());
@@ -1342,32 +1363,46 @@ impl VergeApp {
             head.whole_word,
             head.use_regex,
         );
-        let mut nodes = group
-            .nodes
-            .iter()
-            .filter(|node| {
-                let page_hit = search.idle() || search.hit(&group.name) || search.hit(&node.name);
-                page_hit && node_passes_filter(self, node, &head, &group_search)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        match head.sort.as_str() {
-            "name" => nodes.sort_by(|left, right| {
-                left.name.to_lowercase().cmp(&right.name.to_lowercase())
-            }),
-            "delay" => nodes.sort_by(|left, right| {
-                delay_rank(self.delay_of(&left.name), timeout)
-                    .cmp(&delay_rank(self.delay_of(&right.name), timeout))
-            }),
-            _ => {}
-        }
-        if self.mark_text("proxy-locate") == group.name {
-            if let Some(pos) = nodes.iter().position(|node| node.name == group.now) {
-                let current = nodes.remove(pos);
-                nodes.insert(0, current);
+        let (shown_count, nodes) = if open {
+            let mut filtered = group
+                .nodes
+                .iter()
+                .filter(|node| {
+                    let page_hit =
+                        search.idle() || search.hit(&group.name) || search.hit(&node.name);
+                    page_hit && node_passes_filter(self, node, &head, &group_search)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            match head.sort.as_str() {
+                "name" => filtered.sort_by(|left, right| {
+                    left.name.to_lowercase().cmp(&right.name.to_lowercase())
+                }),
+                "delay" => filtered.sort_by(|left, right| {
+                    delay_rank(self.delay_of(&left.name), timeout)
+                        .cmp(&delay_rank(self.delay_of(&right.name), timeout))
+                }),
+                _ => {}
             }
-        }
-        let shown_count = nodes.len();
+            if self.mark_text("proxy-locate") == group.name {
+                if let Some(pos) = filtered.iter().position(|node| node.name == group.now) {
+                    let current = filtered.remove(pos);
+                    filtered.insert(0, current);
+                }
+            }
+            (filtered.len(), filtered)
+        } else {
+            let count = group
+                .nodes
+                .iter()
+                .filter(|node| {
+                    let page_hit =
+                        search.idle() || search.hit(&group.name) || search.hit(&node.name);
+                    page_hit && node_passes_filter(self, node, &head, &group_search)
+                })
+                .count();
+            (count, Vec::new())
+        };
         let count_label = if shown_count == total_count {
             total_count.to_string()
         } else {
@@ -1407,11 +1442,14 @@ impl VergeApp {
             .border_1()
             .border_color(line(cx))
             .max_w(px(260.))
-            .child(motion::pulsing_dot(
-                SharedString::from(format!("proxy-dot-{}", group.name)),
-                if has_now { success_color() } else { subtle(cx) },
-                has_now,
-            ))
+            .child(
+                div()
+                    .w(px(7.))
+                    .h(px(7.))
+                    .rounded(px(999.))
+                    .flex_shrink_0()
+                    .bg(if has_now { success_color() } else { subtle(cx) }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1432,7 +1470,7 @@ impl VergeApp {
                         .flex_shrink_0()
                         .text_size(px(11.))
                         .font_medium()
-                        .text_color(delay_color(now_delay))
+                        .text_color(delay_color(now_delay, cx))
                         .child(delay_text_i18n(now_delay, now_testing, english)),
                 )
             });
@@ -1470,6 +1508,10 @@ impl VergeApp {
                             .gap(px(6.))
                             .child(
                                 div()
+                                    .min_w(px(0.))
+                                    .flex_shrink_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_sm()
                                     .font_semibold()
                                     .text_ellipsis()
@@ -1482,6 +1524,7 @@ impl VergeApp {
                             ))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .px(px(7.))
                                     .py(px(1.))
                                     .rounded(px(999.))
@@ -1498,7 +1541,7 @@ impl VergeApp {
             );
 
         let delay_busy = self.busy(&format!("delay-group:{group_name}"));
-        let delay_btn = Button::new(SharedString::from(format!("delay-group-{index}")))
+        let delay_btn = Button::new(SharedString::from(format!("delay-group-{group_name}")))
             .xsmall()
             .ghost()
             .compact()
@@ -1506,7 +1549,7 @@ impl VergeApp {
             .when(!delay_busy, |b| b.icon(IconName::Zap))
             .when(delay_busy, |b| {
                 b.w(px(20.)).h(px(20.)).child(motion::spinning_icon(
-                    SharedString::from(format!("gdelay-spin-{index}")),
+                    SharedString::from(format!("gdelay-spin-{group_name}")),
                     IconName::RefreshCw,
                     accent(cx),
                 ))
@@ -1524,7 +1567,7 @@ impl VergeApp {
             .gap(px(3.))
             .items_center()
             .child(
-                Button::new(SharedString::from(format!("locate-group-{index}")))
+                Button::new(SharedString::from(format!("locate-group-{group_name}")))
                     .xsmall()
                     .ghost()
                     .icon(IconName::LocateFixed)
@@ -1546,9 +1589,8 @@ impl VergeApp {
                     })),
             )
             .child(delay_btn)
-            .child(self.group_sort_button(index, &group_name, &head.sort, cx))
+            .child(self.group_sort_button(&group_name, &head.sort, cx))
             .child(self.group_flag_button(
-                index,
                 &group_name,
                 "filter",
                 head.filter_open || !head.filter.is_empty(),
@@ -1557,7 +1599,6 @@ impl VergeApp {
                 cx,
             ))
             .child(self.group_flag_button(
-                index,
                 &group_name,
                 "url",
                 head.url_open,
@@ -1566,7 +1607,6 @@ impl VergeApp {
                 cx,
             ))
             .child(self.group_flag_button(
-                index,
                 &group_name,
                 "show",
                 head.show,
@@ -1599,49 +1639,74 @@ impl VergeApp {
                 }
             });
 
-        let filter_row = if head.filter_open {
-            Some(self.group_filter_row(&group_name, window, cx))
-        } else {
-            None
-        };
-        let latency_row = if head.url_open {
-            Some(self.group_latency_row(&group_name, window, cx))
-        } else {
-            None
-        };
-        let node_grid: AnyElement = if nodes.is_empty() {
-            div()
-                .w_full()
-                .py(px(16.))
-                .text_center()
-                .text_xs()
-                .text_color(muted(cx))
-                .child(self.say("未找到匹配的节点", "No matching nodes"))
-                .into_any_element()
-        } else {
-            let chips: Vec<_> = nodes
-                .into_iter()
-                .map(|node| self.node_chip(&group_name, &now, node, show_detail, cx))
-                .collect();
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .gap(px(8.))
-                .children(chips)
-                .into_any_element()
-        };
+        // Build node chips only while expanded so collapsed groups pay zero layout cost.
+        let collapsible_body = if open {
+            let filter_row = if head.filter_open {
+                Some(self.group_filter_row(&group_name, window, cx))
+            } else {
+                None
+            };
+            let latency_row = if head.url_open {
+                Some(self.group_latency_row(&group_name, window, cx))
+            } else {
+                None
+            };
+            let node_grid: AnyElement = if nodes.is_empty() {
+                div()
+                    .w_full()
+                    .py(px(16.))
+                    .text_center()
+                    .text_xs()
+                    .text_color(muted(cx))
+                    .child(self.say("未找到匹配的节点", "No matching nodes"))
+                    .into_any_element()
+            } else {
+                let cols = self.node_columns(window);
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(nodes.len().div_ceil(cols));
+                let mut iter = nodes
+                    .into_iter()
+                    .map(|node| self.node_chip(&group_name, &now, node, show_detail, cx));
+                loop {
+                    let chunk: Vec<AnyElement> = iter.by_ref().take(cols).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let missing = cols.saturating_sub(chunk.len());
+                    let mut row = h_flex()
+                        .w_full()
+                        .min_w(px(0.))
+                        .gap(px(8.))
+                        .items_stretch()
+                        .children(chunk);
+                    for _ in 0..missing {
+                        row = row.child(div().flex_1().min_w(px(0.)));
+                    }
+                    rows.push(row.into_any_element());
+                }
+                v_flex()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap(px(8.))
+                    .children(rows)
+                    .into_any_element()
+            };
 
-        let collapsible_body = v_flex()
-            .w_full()
-            .gap(px(10.))
-            .px(px(14.))
-            .pt(px(10.))
-            .pb(px(14.))
-            .border_t_1()
-            .border_color(line(cx))
-            .children(filter_row)
-            .children(latency_row)
-            .child(node_grid);
+            Some(
+                v_flex()
+                    .w_full()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .pt(px(10.))
+                    .pb(px(14.))
+                    .border_t_1()
+                    .border_color(line(cx))
+                    .children(filter_row)
+                    .children(latency_row)
+                    .child(node_grid),
+            )
+        } else {
+            None
+        };
 
         div()
             .w_full()
@@ -1659,9 +1724,8 @@ impl VergeApp {
                 Collapsible::new()
                     .w_full()
                     .open(open)
-                    .motion_id(SharedString::from(format!("proxy-group-{}", group.name)))
                     .child(header)
-                    .content(collapsible_body),
+                    .when_some(collapsible_body, |c, body| c.content(body)),
             )
             .into_any_element()
     }
@@ -1742,14 +1806,23 @@ impl VergeApp {
             .into_any_element()
     }
 
-    fn node_width(&self) -> f32 {
-        match self.snap.verge.proxy_layout_column {
-            1 => 640.,
-            2 => 320.,
-            3 => 220.,
-            4 => 168.,
-            5 => 136.,
-            _ => 220.,
+    fn node_columns(&self, window: &Window) -> usize {
+        let fixed = self.snap.verge.proxy_layout_column;
+        if (1..=5).contains(&fixed) {
+            return usize::from(fixed);
+        }
+        let sidebar = if self.collapsed { 68. } else { 216. };
+        let avail = f32::from(window.viewport_size().width) - sidebar - 100.;
+        if avail >= 1120. {
+            5
+        } else if avail >= 860. {
+            4
+        } else if avail >= 600. {
+            3
+        } else if avail >= 360. {
+            2
+        } else {
+            1
         }
     }
 
@@ -1828,7 +1901,7 @@ impl VergeApp {
                     .text_color(if testing {
                         accent(cx)
                     } else {
-                        delay_color(delay)
+                        delay_color(delay, cx)
                     })
                     .child(delay_text_i18n(delay, testing, english)),
             )
@@ -1855,8 +1928,6 @@ impl VergeApp {
             cx.notify();
         });
 
-        let single_col = self.snap.verge.proxy_layout_column == 1;
-        let width = self.node_width();
         let accent_bar = div()
             .absolute()
             .left_0()
@@ -1911,8 +1982,7 @@ impl VergeApp {
             v_flex()
                 .relative()
                 .overflow_hidden()
-                .when(single_col, |s| s.w_full())
-                .when(!single_col, |s| s.w(px(width)))
+                .flex_1()
                 .min_w(px(0.))
                 .gap(px(6.))
                 .pl(if highlighted { px(12.) } else { px(10.) })
@@ -1968,8 +2038,7 @@ impl VergeApp {
             h_flex()
                 .relative()
                 .overflow_hidden()
-                .when(single_col, |s| s.w_full())
-                .when(!single_col, |s| s.w(px(width)))
+                .flex_1()
                 .min_w(px(0.))
                 .items_center()
                 .gap(px(6.))
@@ -2099,6 +2168,7 @@ fn group_icon_view(
                 .path(asset)
                 .w(px(30.))
                 .h(px(30.))
+                .text_color(ink(cx))
                 .into_any_element()
         } else {
             gpui_kit::img(asset)

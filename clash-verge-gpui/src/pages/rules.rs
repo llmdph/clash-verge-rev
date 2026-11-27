@@ -1,4 +1,4 @@
-use crate::app::VergeApp;
+use crate::app::{VergeApp, set_input};
 use crate::model::{Cmd, Page, ProviderInfo, RuleRow};
 use crate::style::*;
 use crate::widgets::{
@@ -9,11 +9,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement, SharedString, Window, div, px, rgb,
+    AnyElement, ClipboardItem, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement as _, Window, div, px, rgb,
 };
 
 impl VergeApp {
@@ -23,37 +23,32 @@ impl VergeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let search = self.text_search("rule", &self.rule_query);
+        let invalid_regex = search.invalid();
         let policy_filter = self.mark_text("rule-policy-filter");
 
+        let total_rules = self.snap.rules.len();
         let mut total_direct = 0usize;
         let mut total_reject = 0usize;
         let mut total_proxy = 0usize;
-        for row in &self.snap.rules {
+        let mut matched_count = 0usize;
+        let mut rows: Vec<(usize, RuleRow)> = Vec::with_capacity(300.min(total_rules));
+        for (index, row) in self.snap.rules.iter().enumerate() {
             match rule_policy_bucket(&row.proxy) {
                 RuleBucket::Direct => total_direct += 1,
                 RuleBucket::Reject => total_reject += 1,
                 RuleBucket::Proxy => total_proxy += 1,
             }
+            if policy_filter_matches(&row.proxy, &policy_filter)
+                && (search.hit(&row.payload) || search.hit(&row.kind) || search.hit(&row.proxy))
+            {
+                matched_count += 1;
+                if rows.len() < 300 {
+                    rows.push((index + 1, row.clone()));
+                }
+            }
         }
 
-        let matched: Vec<(usize, RuleRow)> = self
-            .snap
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                let text_ok = search.hit(&row.payload)
-                    || search.hit(&row.kind)
-                    || search.hit(&row.proxy);
-                text_ok && policy_filter_matches(&row.proxy, &policy_filter)
-            })
-            .map(|(index, row)| (index + 1, row.clone()))
-            .collect();
-
-        let total_rules = self.snap.rules.len();
-        let matched_count = matched.len();
         let hidden = matched_count.saturating_sub(300);
-        let rows: Vec<_> = matched.into_iter().take(300).collect();
         let core_ok = self.snap.core_ok;
         let provider_count = self.snap.rule_providers.len();
         let has_providers = provider_count > 0;
@@ -123,6 +118,7 @@ impl VergeApp {
                 cx,
             ));
 
+        let has_query = !self.rule_query.is_empty();
         let toolbar = v_flex()
             .w_full()
             .flex_none()
@@ -132,8 +128,28 @@ impl VergeApp {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.rule_input).small()))
-                    .child(self.search_tools("rule", cx)),
+                    .child(
+                        div().flex_1().min_w(px(180.)).child(
+                            Input::new(&self.rule_input)
+                                .small()
+                                .prefix(Icon::new(IconName::Search).xsmall().text_color(subtle(cx)))
+                                .when(has_query, |input| {
+                                    input.suffix(
+                                        Button::new("rule-search-clear")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::X)
+                                            .tooltip(self.say("清空搜索", "Clear search"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                set_input(&this.rule_input, "", window, cx);
+                                                this.rule_query.clear();
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        ),
+                    )
+                    .child(self.rule_search_tools(invalid_regex, cx)),
             )
             .child(filter_pills);
 
@@ -170,14 +186,16 @@ impl VergeApp {
                 ))
                 .into_any_element()
         } else if rows.is_empty() {
-            let reset_btn = if !policy_filter.is_empty() {
+            let reset_btn = if filtered {
                 Some(
                     Button::new("rules-clear-filter")
                         .small()
                         .ghost()
                         .label(self.say("重置筛选", "Clear Filter"))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.set_mark("rule-policy-filter", "");
+                            this.rule_query.clear();
+                            set_input(&this.rule_input, "", window, cx);
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -244,6 +262,7 @@ impl VergeApp {
                         format!("{},{},{}", row.kind, row.payload, row.proxy)
                     };
                     h_flex()
+                        .id(SharedString::from(format!("rule-row-{index}")))
                         .w_full()
                         .px(px(14.))
                         .py(px(9.))
@@ -253,21 +272,16 @@ impl VergeApp {
                         .border_color(line(cx).opacity(0.65))
                         .cursor_pointer()
                         .hover(|s| s.bg(hover_bg(cx)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_line.clone(),
-                                ));
-                                let msg = if this.en() {
-                                    format!("Copied: {copy_line}")
-                                } else {
-                                    format!("已复制：{copy_line}")
-                                };
-                                this.toast(true, msg);
-                                cx.notify();
-                            }),
-                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_line.clone()));
+                            let msg = if this.en() {
+                                format!("Copied: {copy_line}")
+                            } else {
+                                format!("已复制：{copy_line}")
+                            };
+                            this.toast(true, msg);
+                            cx.notify();
+                        }))
                         .child(
                             div()
                                 .w(px(38.))
@@ -279,11 +293,28 @@ impl VergeApp {
                         )
                         .child(
                             div()
-                                .w(px(138.))
+                                .w(px(148.))
                                 .flex_none()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
-                                .child(proto_badge(kind, cx)),
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(well_bg(cx))
+                                        .border_1()
+                                        .border_color(line(cx))
+                                        .text_xs()
+                                        .text_color(muted(cx))
+                                        .child(kind),
+                                ),
                         )
                         .child(
                             div()
@@ -441,14 +472,44 @@ impl VergeApp {
                     .text_color(if selected { color } else { subtle(cx) })
                     .child(count.to_string()),
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.set_mark("rule-policy-filter", next_value.clone());
-                    cx.notify();
-                }),
-            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_mark("rule-policy-filter", next_value.clone());
+                cx.notify();
+            }))
             .into_any_element()
+    }
+
+    fn rule_search_tools(&mut self, invalid: bool, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = h_flex().gap_1().items_center();
+        for (flag, zh, en) in [("case", "Aa", "Aa"), ("word", "全字", "Word"), ("regex", ".*", ".*")]
+        {
+            let on = self.marked(&format!("rule-{flag}"));
+            let key = format!("rule-{flag}");
+            let label = self.say(zh, en).to_string();
+            let tip = match flag {
+                "case" => self.say("区分大小写", "Match Case"),
+                "word" => self.say("全字匹配", "Match Whole Word"),
+                _ => self.say("正则表达式", "Use Regular Expression"),
+            };
+            let mut button = Button::new(SharedString::from(format!("search-rule-{flag}")))
+                .xsmall()
+                .tooltip(tip)
+                .label(SharedString::from(label));
+            button = if on { button.primary() } else { button.ghost() };
+            row = row.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_mark(&key);
+                cx.notify();
+            })));
+        }
+        if invalid {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(danger_color())
+                    .child(self.say("无效正则", "Invalid regex")),
+            );
+        }
+        row.into_any_element()
     }
 
     fn rule_provider_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -531,7 +592,7 @@ impl VergeApp {
         widgets::modal_shell(
             "rule-providers",
             580.0,
-            460.0,
+            440.0,
             self.say("规则集合", "Rule Providers"),
             Some((IconName::Layers, accent(cx))),
             move |window, cx| on_close(&(), window, cx),

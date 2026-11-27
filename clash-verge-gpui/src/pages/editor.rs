@@ -2,7 +2,7 @@ use crate::style::*;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement, SharedString, Window,
@@ -57,7 +57,7 @@ const GROUP_TYPES: &[&str] = &["select", "url-test", "fallback", "load-balance",
 
 impl VergeApp {
     pub(crate) fn profile_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        self.ensure_editor();
+        self.ensure_editor(window, cx);
         match self.mark_text("profile-editor").as_str() {
             "nodes" => self.node_editor(window, cx),
             "groups" => self.group_editor(window, cx),
@@ -65,13 +65,22 @@ impl VergeApp {
         }
     }
 
-    fn ensure_editor(&mut self) {
+    fn ensure_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self.mark_text("profile-editor");
         let stamp = cache_stamp(&self.viewer_cache, self.viewer_uid.as_deref().unwrap_or(""), &kind);
         if self.marked("editor-ready") && self.mark_text("editor-source") == stamp {
             return;
         }
-        let value = serde_yaml_ng::from_str::<Value>(&self.viewer_cache).unwrap_or(Value::Mapping(Mapping::new()));
+        let (value, parse_failed) = if self.viewer_cache.trim().is_empty() {
+            (Value::Mapping(Mapping::new()), false)
+        } else {
+            match serde_yaml_ng::from_str::<Value>(&self.viewer_cache) {
+                Ok(Value::Null) => (Value::Mapping(Mapping::new()), false),
+                Ok(v @ Value::Mapping(_)) => (v, false),
+                Ok(_) | Err(_) => (Value::Mapping(Mapping::new()), true),
+            }
+        };
+        self.set_mark("editor-parse-err", if parse_failed { "1" } else { "0" });
         let root = value.as_mapping();
         let merge_file = looks_merge(root);
         let (primary_key, merge) = match kind.as_str() {
@@ -109,21 +118,43 @@ impl VergeApp {
             self.set_mark("editor-key", primary_key);
         }
         self.set_mark("editor-bucket", "primary");
-        self.set_mark("editor-index", "");
-        self.set_mark("group-lazy", "0");
-        self.set_mark("group-udp", "0");
-        self.set_mark("group-hidden", "0");
-        self.set_mark("group-all", "0");
-        self.set_mark("group-all-proxies", "0");
-        self.set_mark("group-all-providers", "0");
-        self.set_mark("rule-resolve", "0");
-        self.set_mark("node-tls", "0");
-        self.set_mark("node-skip-cert", "0");
-        self.set_mark("node-udp", "0");
-        self.set_mark("node-tfo", "0");
-        self.set_mark("node-uot", "0");
+        self.editor_query.clear();
+        set_input(&self.edit_find, "", window, cx);
+        self.reset_editor_form(window, cx);
         self.set_mark("editor-source", stamp);
         self.set_mark("editor-ready", "1");
+    }
+
+    fn reset_editor_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mark("editor-edit", "");
+        self.set_mark("editor-edit-bucket", "");
+        set_input(&self.edit_a, "", window, cx);
+        set_input(&self.edit_b, "", window, cx);
+        set_input(&self.edit_c, "", window, cx);
+        let node_inputs: Vec<_> = self.node_inputs.values().cloned().collect();
+        for input in node_inputs {
+            set_input(&input, "", window, cx);
+        }
+        let group_inputs: Vec<_> = self.group_inputs.values().cloned().collect();
+        for input in group_inputs {
+            set_input(&input, "", window, cx);
+        }
+        for flag in [
+            "group-lazy",
+            "group-udp",
+            "group-hidden",
+            "group-all",
+            "group-all-proxies",
+            "group-all-providers",
+            "rule-resolve",
+            "node-tls",
+            "node-skip-cert",
+            "node-udp",
+            "node-tfo",
+            "node-uot",
+        ] {
+            self.set_mark(flag, "0");
+        }
     }
 
     fn rule_editor(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -266,10 +297,11 @@ impl VergeApp {
             .border_1()
             .border_color(line(cx))
             .when(is_editing, |this| {
+                let display_num = editing_idx.parse::<usize>().map(|n| n + 1).unwrap_or(1);
                 let edit_label = if self.en() {
-                    format!("Editing item #{editing_idx}")
+                    format!("Editing item #{display_num}")
                 } else {
-                    format!("正在编辑第 {editing_idx} 项")
+                    format!("正在编辑第 {display_num} 项")
                 };
                 this.child(
                     h_flex()
@@ -378,9 +410,35 @@ impl VergeApp {
                     }))),
                 )
             })
+            .when(self.marked("editor-parse-err"), |this| {
+                this.child(
+                    h_flex()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(warning_color().opacity(0.12))
+                        .border_1()
+                        .border_color(warning_color().opacity(0.32))
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::new(IconName::TriangleAlert).xsmall().text_color(warning_color()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .text_color(warning_color())
+                                .whitespace_normal()
+                                .child(self.say(
+                                    "当前 YAML 存在语法错误，请先在源码视图修复后再使用可视化保存",
+                                    "Existing YAML has syntax errors. Fix it in the raw editor before saving here.",
+                                )),
+                        ),
+                )
+            })
             .when(kind == "groups", |this| this.child(self.group_fields(cx)))
             .when(kind == "groups", |this| this.child(self.group_toggles(cx)))
-            .when(kind == "nodes", |this| this.child(self.node_fields(cx)))
+            .when(kind == "nodes", |this| this.child(self.node_fields(picked, cx)))
             .when(kind == "nodes", |this| this.child(self.node_toggles(cx)))
             .child(div().w_full().h(px(1.)).my(px(2.)).bg(line(cx).opacity(0.65)))
             .child(self.editor_actions(merge, &kind, cx));
@@ -407,13 +465,14 @@ impl VergeApp {
                             "editor-bucket-tabs",
                             bucket_labels,
                             bucket_idx,
-                            cx.listener(|this, idx: &usize, _, cx| {
+                            cx.listener(|this, idx: &usize, window, cx| {
                                 let next = match *idx {
                                     1 => "append",
                                     2 => "delete",
                                     _ => "primary",
                                 };
                                 this.set_mark("editor-bucket", next);
+                                this.reset_editor_form(window, cx);
                                 cx.notify();
                             }),
                         ))
@@ -466,11 +525,7 @@ impl VergeApp {
                     .ghost()
                     .label(self.say("取消编辑", "Cancel Edit"))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_mark("editor-edit", "");
-                        this.set_mark("editor-edit-bucket", "");
-                        set_input(&this.edit_a, "", window, cx);
-                        set_input(&this.edit_b, "", window, cx);
-                        set_input(&this.edit_c, "", window, cx);
+                        this.reset_editor_form(window, cx);
                         cx.notify();
                     })),
             );
@@ -518,7 +573,8 @@ impl VergeApp {
                             .small()
                             .ghost()
                             .label(self.say("取消", "Cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reset_editor_form(window, cx);
                                 this.close_viewer();
                                 cx.notify();
                             })),
@@ -528,10 +584,10 @@ impl VergeApp {
                             .small()
                             .primary()
                             .icon(IconName::Check)
-                            .loading(self.busy_prefix("profile:") || self.busy("reload"))
+                            .loading(self.busy_prefix("profile:"))
                             .label(self.say("保存", "Save"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_editor();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_editor(window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -555,9 +611,7 @@ impl VergeApp {
             .label(label.to_string())
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.add_editor_rows(&kind, &bucket, window, cx) {
-                    set_input(&this.edit_a, "", window, cx);
-                    set_input(&this.edit_b, "", window, cx);
-                    set_input(&this.edit_c, "", window, cx);
+                    this.reset_editor_form(window, cx);
                 }
                 cx.notify();
             }))
@@ -654,7 +708,7 @@ impl VergeApp {
             column.into_any_element()
         } else {
             column
-                .child(self.editor_rows(matched, kind, bucket, cx))
+                .child(self.editor_rows(matched, total, has_query, kind, bucket, cx))
                 .into_any_element()
         }
     }
@@ -662,6 +716,8 @@ impl VergeApp {
     fn editor_rows(
         &self,
         rows: Vec<(usize, EditorRow)>,
+        total: usize,
+        has_query: bool,
         kind: &str,
         bucket: &str,
         cx: &Context<Self>,
@@ -811,6 +867,7 @@ impl VergeApp {
                             .child(self.row_button(
                                 index,
                                 true,
+                                has_query || index == 0,
                                 IconName::ChevronUp,
                                 self.say("上移", "Move Up"),
                                 cx,
@@ -818,6 +875,7 @@ impl VergeApp {
                             .child(self.row_button(
                                 index,
                                 false,
+                                has_query || index + 1 >= total,
                                 IconName::ChevronDown,
                                 self.say("下移", "Move Down"),
                                 cx,
@@ -845,8 +903,9 @@ impl VergeApp {
                                     .danger()
                                     .icon(IconName::Trash)
                                     .tooltip(self.say("删除", "Delete"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.remove_editor_row(index);
+                                        this.reset_editor_form(window, cx);
                                         cx.notify();
                                     })),
                             ),
@@ -859,6 +918,7 @@ impl VergeApp {
         &self,
         index: usize,
         up: bool,
+        disabled: bool,
         icon: IconName,
         tip: &str,
         cx: &Context<Self>,
@@ -871,16 +931,21 @@ impl VergeApp {
         Button::new(SharedString::from(id))
             .xsmall()
             .ghost()
+            .disabled(disabled)
             .icon(icon)
             .tooltip(tip.to_string())
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if disabled {
+                    return;
+                }
                 this.move_editor_row(index, up);
+                this.reset_editor_form(window, cx);
                 cx.notify();
             }))
     }
 
     fn add_editor_rows(&mut self, kind: &str, bucket: &str, _window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let rows = match self.rows_from_form(kind, cx) {
+        let rows = match self.rows_from_form(kind, bucket, cx) {
             Ok(rows) => rows,
             Err(message) => {
                 self.toast(false, message);
@@ -888,7 +953,12 @@ impl VergeApp {
             }
         };
         if rows.is_empty() {
-            self.toast(false, self.say("规则条件缺失", "Rule Condition Required"));
+            let msg = match kind {
+                "nodes" => self.say("请填写节点信息或粘贴节点 URI", "Enter proxy details or paste a proxy URI"),
+                "groups" => self.say("代理组名称不能为空", "Group Name Required"),
+                _ => self.say("规则条件缺失", "Rule Condition Required"),
+            };
+            self.toast(false, msg);
             return false;
         }
         if bucket != "delete" && !self.mark_text("editor-edit").is_empty() {
@@ -904,33 +974,79 @@ impl VergeApp {
                 return true;
             }
         }
-                self.set_mark("editor-bucket", bucket);
+        self.set_mark("editor-bucket", bucket);
         for row in rows {
             self.push_editor_row(bucket, row);
         }
         true
     }
 
-    fn rows_from_form(&mut self, kind: &str, cx: &gpui_kit::App) -> Result<Vec<EditorRow>, String> {
+    fn rows_from_form(&mut self, kind: &str, bucket: &str, cx: &gpui_kit::App) -> Result<Vec<EditorRow>, String> {
         let first = self.edit_a.read(cx).value().trim().to_string();
         let second = self.edit_b.read(cx).value().trim().to_string();
         let third = self.edit_c.read(cx).value().trim().to_string();
+        let is_delete = bucket == "delete";
         match kind {
             "nodes" => {
-                if second.contains("://") {
-                    match node_rows(&first, &second, &third, &{
+                if is_delete {
+                    let target = if !first.is_empty() { first } else { second };
+                    if target.is_empty() {
+                        return Err(self
+                            .say("请填写要删除的节点名称", "Enter the proxy name to delete")
+                            .to_string());
+                    }
+                    return Ok(vec![EditorRow {
+                        title: target,
+                        ..EditorRow::default()
+                    }]);
+                }
+                let decoded_uris = if second.contains("://") {
+                    None
+                } else {
+                    b64_decode(&second)
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .filter(|text| text.contains("://"))
+                };
+                if second.contains("://") || decoded_uris.is_some() {
+                    let source = decoded_uris.as_deref().unwrap_or(&second);
+                    let fallback = {
                         let value = self.mark_text("node-type");
                         if value.is_empty() { "ss".to_string() } else { value }
-                    }) {
+                    };
+                    match node_rows(&first, source, &third, &fallback) {
                         Ok(rows) => Ok(rows),
-                        Err(code) if code == "empty" => Err(self.say("规则条件缺失", "Rule Condition Required").to_string()),
-                        Err(_) => Err(self.say("无效规则", "Invalid Rule").to_string()),
+                        Err(code) if code == "empty" => Err(self
+                            .say("请填写节点信息或粘贴节点 URI", "Enter proxy details or paste a proxy URI")
+                            .to_string()),
+                        Err(_) => Err(self.say("无法解析节点 URI", "Invalid proxy URI").to_string()),
                     }
-                } else if !first.is_empty() || !second.is_empty() {
+                } else if !first.is_empty() || !second.is_empty() || !third.is_empty() {
+                    if first.is_empty() || second.is_empty() {
+                        return Err(self
+                            .say("请填写节点名称和服务器地址", "Node name and server are required")
+                            .to_string());
+                    }
+                    if !valid_port(&third) {
+                        return Err(self
+                            .say("请输入有效的端口号 (1-65535)", "Enter a valid port number (1–65535)")
+                            .to_string());
+                    }
                     let node_type = {
                         let value = self.mark_text("node-type");
                         if value.is_empty() { "ss".to_string() } else { value }
                     };
+                    if node_type == "vmess" {
+                        let aid = self
+                            .node_inputs
+                            .get("alterId")
+                            .map(|input| input.read(cx).value().trim().to_string())
+                            .unwrap_or_default();
+                        if !aid.is_empty() && aid.parse::<u16>().is_err() {
+                            return Err(self
+                                .say("请输入有效的 alterId 数字 (0-65535)", "Enter a valid numeric alterId (0–65535)")
+                                .to_string());
+                        }
+                    }
                     let raw = self.node_raw(&first, &second, &third, &node_type, cx);
                     Ok(vec![EditorRow {
                         title: first,
@@ -940,12 +1056,20 @@ impl VergeApp {
                         raw,
                     }])
                 } else {
-                    Err(self.say("规则条件缺失", "Rule Condition Required").to_string())
+                    Err(self
+                        .say("请填写节点信息或粘贴节点 URI", "Enter proxy details or paste a proxy URI")
+                        .to_string())
                 }
-            },
+            }
             "groups" => {
                 if first.is_empty() {
                     return Err(self.say("代理组名称不能为空", "Group Name Required").to_string());
+                }
+                if is_delete {
+                    return Ok(vec![EditorRow {
+                        title: first,
+                        ..EditorRow::default()
+                    }]);
                 }
                 if self.group_name_taken(&first) {
                     return Err(self.say("代理组名称已存在", "Group Name Already Exists").to_string());
@@ -992,6 +1116,22 @@ impl VergeApp {
         }
     }
 
+    fn editing_row_mapping(&self) -> Mapping {
+        let Some(index) = self.mark_text("editor-edit").parse::<usize>().ok() else {
+            return Mapping::new();
+        };
+        let bucket = self.mark_text("editor-edit-bucket");
+        let list = if bucket == "append" {
+            &self.editor_extra
+        } else {
+            &self.editor_primary
+        };
+        list.get(index)
+            .and_then(|row| serde_yaml_ng::from_str::<Value>(&row.raw).ok())
+            .and_then(|value| value.as_mapping().cloned())
+            .unwrap_or_default()
+    }
+
     fn group_name_taken(&self, name: &str) -> bool {
         let skip = self.mark_text("editor-edit").parse::<usize>().ok();
         let editing_extra = self.mark_text("editor-edit-bucket") == "append";
@@ -1009,16 +1149,26 @@ impl VergeApp {
         if bucket == "delete" { return; }
         let row = if bucket == "append" { self.editor_extra.get(index).cloned() } else { self.editor_primary.get(index).cloned() };
         let Some(row) = row else { return };
+        let kind = if row.kind.is_empty() { "ss".to_string() } else { row.kind.clone() };
         set_input(&self.edit_a, &row.title, window, cx);
         set_input(&self.edit_b, &row.detail, window, cx);
         set_input(&self.edit_c, &row.extra, window, cx);
-        self.set_mark("node-type", if row.kind.is_empty() { "ss".to_string() } else { row.kind.clone() });
+        self.set_mark("node-type", kind.clone());
         self.ensure_node_inputs(window, cx);
         let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&row.raw).ok();
         let map = parsed.as_ref().and_then(|value| value.as_mapping());
         let get_text = |key: &str| map.map(|item| yaml_text(item, key)).unwrap_or_default();
         let get_flag = |key: &str| map.and_then(|item| item.get(serde_yaml_ng::Value::String(key.into()))).and_then(|value| value.as_bool()).unwrap_or(false);
-        for key in ["password", "cipher", "uuid", "alterId", "network", "alpn", "flow", "client-fingerprint", "obfs", "congestion-controller"] {
+        let pwd_val = if matches!(kind.as_str(), "vless" | "vmess") {
+            let uuid = get_text("uuid");
+            if uuid.is_empty() { get_text("password") } else { uuid }
+        } else {
+            get_text("password")
+        };
+        if let Some(input) = self.node_inputs.get("password").cloned() {
+            set_input(&input, &pwd_val, window, cx);
+        }
+        for key in ["cipher", "alterId", "network", "alpn", "flow", "client-fingerprint", "obfs", "congestion-controller"] {
             let val = get_text(key);
             if let Some(input) = self.node_inputs.get(key).cloned() {
                 set_input(&input, &val, window, cx);
@@ -1026,7 +1176,12 @@ impl VergeApp {
         }
         let sni = if !get_text("sni").is_empty() { get_text("sni") } else { get_text("servername") };
         if let Some(input) = self.node_inputs.get("sni").cloned() { set_input(&input, &sni, window, cx); }
-        let path = map.and_then(|m| m.get(serde_yaml_ng::Value::String("ws-opts".into())).or_else(|| m.get(serde_yaml_ng::Value::String("http-opts".into()))))
+        let path = map
+            .and_then(|m| {
+                m.get(serde_yaml_ng::Value::String("ws-opts".into()))
+                    .or_else(|| m.get(serde_yaml_ng::Value::String("http-opts".into())))
+                    .or_else(|| m.get(serde_yaml_ng::Value::String("h2-opts".into())))
+            })
             .and_then(|opts| opts.as_mapping())
             .map(|opts| yaml_text(opts, "path"))
             .or_else(|| map.and_then(|m| m.get(serde_yaml_ng::Value::String("grpc-opts".into()))).and_then(|opts| opts.as_mapping()).map(|opts| yaml_text(opts, "grpc-service-name")))
@@ -1064,17 +1219,18 @@ impl VergeApp {
 
     fn ensure_node_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked("node-inputs") { return; }
-        for key in ["password", "cipher", "uuid", "alterId", "sni", "network", "path", "alpn", "flow", "client-fingerprint", "public-key", "short-id", "obfs", "congestion-controller"] {
+        for key in ["password", "cipher", "alterId", "sni", "network", "path", "alpn", "flow", "client-fingerprint", "public-key", "short-id", "obfs", "congestion-controller"] {
             let input = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
             self.node_inputs.insert(key.to_string(), input);
         }
         self.set_mark("node-inputs", "1");
     }
 
-    fn node_fields(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn node_fields(&mut self, picked: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let fields = [
             ("password", "密码 / 密钥 / UUID", "Password / UUID"),
             ("cipher", "加密方式", "Cipher"),
+            ("alterId", "额外 ID (alterId)", "Alter ID"),
             ("sni", "SNI / 域名", "SNI / Server Name"),
             ("network", "传输协议 (ws/grpc/h2/http/tcp)", "Network"),
             ("path", "路径 / gRPC 服务名", "Path / gRPC service name"),
@@ -1088,6 +1244,9 @@ impl VergeApp {
         ];
         let mut column = v_flex().gap_1();
         for (key, zh, en) in fields {
+            if key == "alterId" && picked != "vmess" {
+                continue;
+            }
             let Some(input) = self.node_inputs.get(key).cloned() else { continue };
             column = column
                 .child(div().text_xs().text_color(muted(cx)).child(self.say(zh, en)))
@@ -1113,7 +1272,7 @@ impl VergeApp {
     }
 
     fn node_raw(&self, name: &str, server: &str, port: &str, kind: &str, cx: &gpui_kit::App) -> String {
-        let mut map = Mapping::new();
+        let mut map = self.editing_row_mapping();
         put(&mut map, "name", name);
         put(&mut map, "type", kind);
         put(&mut map, "server", server);
@@ -1124,59 +1283,96 @@ impl VergeApp {
         }
         let get = |key: &str| self.node_inputs.get(key).map(|input| input.read(cx).value().trim().to_string()).unwrap_or_default();
         let pwd = get("password");
-        if !pwd.is_empty() {
-            if matches!(kind, "vless" | "vmess") { put(&mut map, "uuid", &pwd); }
-            else { put(&mut map, "password", &pwd); }
+        if matches!(kind, "vless" | "vmess") {
+            map.remove(Value::String("password".into()));
+            set_or_remove_text(&mut map, "uuid", &pwd);
+        } else {
+            set_or_remove_text(&mut map, "password", &pwd);
         }
-        let uuid = get("uuid");
-        if !uuid.is_empty() { put(&mut map, "uuid", &uuid); }
-        let cipher = get("cipher");
-        if !cipher.is_empty() { put(&mut map, "cipher", &cipher); }
-        let alter_id = get("alterId");
-        if !alter_id.is_empty() { put_number(&mut map, "alterId", &alter_id); }
+        set_or_remove_text(&mut map, "cipher", &get("cipher"));
+        if kind == "vmess" {
+            set_or_remove_number(&mut map, "alterId", &get("alterId"));
+        } else {
+            map.remove(Value::String("alterId".into()));
+        }
         let sni = get("sni");
-        if !sni.is_empty() {
-            if matches!(kind, "hysteria" | "hysteria2" | "tuic" | "anytls" | "trojan") { put(&mut map, "sni", &sni); }
-            else { put(&mut map, "servername", &sni); }
+        let use_sni = matches!(kind, "hysteria" | "hysteria2" | "tuic" | "anytls" | "trojan");
+        if sni.is_empty() {
+            map.remove(Value::String("sni".into()));
+            map.remove(Value::String("servername".into()));
+        } else if use_sni {
+            map.remove(Value::String("servername".into()));
+            put(&mut map, "sni", &sni);
+        } else {
+            map.remove(Value::String("sni".into()));
+            put(&mut map, "servername", &sni);
         }
         let network = get("network");
-        if !network.is_empty() { put(&mut map, "network", &network); }
+        set_or_remove_text(&mut map, "network", &network);
         let path = get("path");
-        if !path.is_empty() {
-            if network == "grpc" {
-                let mut opts = Mapping::new();
-                put(&mut opts, "grpc-service-name", &path);
-                map.insert(Value::String("grpc-opts".into()), Value::Mapping(opts));
+        if network == "grpc" {
+            let mut opts = map
+                .get(Value::String("grpc-opts".into()))
+                .and_then(Value::as_mapping)
+                .cloned()
+                .unwrap_or_default();
+            set_or_remove_text(&mut opts, "grpc-service-name", &path);
+            if opts.is_empty() {
+                map.remove(Value::String("grpc-opts".into()));
             } else {
-                let mut opts = Mapping::new();
-                put(&mut opts, "path", &path);
-                map.insert(Value::String(if network == "http" { "http-opts".into() } else { "ws-opts".into() }), Value::Mapping(opts));
+                map.insert(Value::String("grpc-opts".into()), Value::Mapping(opts));
+            }
+        } else if network == "h2" {
+            let mut opts = map
+                .get(Value::String("h2-opts".into()))
+                .and_then(Value::as_mapping)
+                .cloned()
+                .unwrap_or_default();
+            set_or_remove_text(&mut opts, "path", &path);
+            if opts.is_empty() {
+                map.remove(Value::String("h2-opts".into()));
+            } else {
+                map.insert(Value::String("h2-opts".into()), Value::Mapping(opts));
+            }
+        } else {
+            let opts_key = if network == "http" { "http-opts" } else { "ws-opts" };
+            let mut opts = map
+                .get(Value::String(opts_key.into()))
+                .and_then(Value::as_mapping)
+                .cloned()
+                .unwrap_or_default();
+            set_or_remove_text(&mut opts, "path", &path);
+            if opts.is_empty() {
+                map.remove(Value::String(opts_key.into()));
+            } else {
+                map.insert(Value::String(opts_key.into()), Value::Mapping(opts));
             }
         }
-        let alpn = get("alpn");
-        if !alpn.is_empty() { put_list(&mut map, "alpn", &alpn); }
-        let flow = get("flow");
-        if !flow.is_empty() { put(&mut map, "flow", &flow); }
-        let fp = get("client-fingerprint");
-        if !fp.is_empty() { put(&mut map, "client-fingerprint", &fp); }
+        set_or_remove_list(&mut map, "alpn", &get("alpn"));
+        set_or_remove_text(&mut map, "flow", &get("flow"));
+        set_or_remove_text(&mut map, "client-fingerprint", &get("client-fingerprint"));
         let pbk = get("public-key");
         let sid = get("short-id");
-        if !pbk.is_empty() || !sid.is_empty() {
-            let mut reality = Mapping::new();
-            if !pbk.is_empty() { put(&mut reality, "public-key", &pbk); }
-            if !sid.is_empty() { put(&mut reality, "short-id", &sid); }
+        let mut reality = map
+            .get(Value::String("reality-opts".into()))
+            .and_then(Value::as_mapping)
+            .cloned()
+            .unwrap_or_default();
+        set_or_remove_text(&mut reality, "public-key", &pbk);
+        set_or_remove_text(&mut reality, "short-id", &sid);
+        if reality.is_empty() {
+            map.remove(Value::String("reality-opts".into()));
+        } else {
             map.insert(Value::String("reality-opts".into()), Value::Mapping(reality));
         }
-        let obfs = get("obfs");
-        if !obfs.is_empty() { put(&mut map, "obfs", &obfs); }
-        let cc = get("congestion-controller");
-        if !cc.is_empty() { put(&mut map, "congestion-controller", &cc); }
+        set_or_remove_text(&mut map, "obfs", &get("obfs"));
+        set_or_remove_text(&mut map, "congestion-controller", &get("congestion-controller"));
 
-        if self.marked("node-tls") { map.insert(Value::String("tls".into()), Value::Bool(true)); }
-        if self.marked("node-skip-cert") { map.insert(Value::String("skip-cert-verify".into()), Value::Bool(true)); }
-        if self.marked("node-udp") { map.insert(Value::String("udp".into()), Value::Bool(true)); }
-        if self.marked("node-tfo") { map.insert(Value::String("tfo".into()), Value::Bool(true)); }
-        if self.marked("node-uot") { map.insert(Value::String("udp-over-tcp".into()), Value::Bool(true)); }
+        set_or_remove_bool(&mut map, "tls", self.marked("node-tls"));
+        set_or_remove_bool(&mut map, "skip-cert-verify", self.marked("node-skip-cert"));
+        set_or_remove_bool(&mut map, "udp", self.marked("node-udp"));
+        set_or_remove_bool(&mut map, "tfo", self.marked("node-tfo"));
+        set_or_remove_bool(&mut map, "udp-over-tcp", self.marked("node-uot"));
         serde_yaml_ng::to_string(&Value::Mapping(map)).unwrap_or_default()
     }
 
@@ -1190,6 +1386,7 @@ impl VergeApp {
         }
         let row = if bucket == "append" { self.editor_extra.get(index).cloned() } else { self.editor_primary.get(index).cloned() };
         let Some(row) = row else { return };
+        self.ensure_group_inputs(window, cx);
         set_input(&self.edit_a, &row.title, window, cx);
         set_input(&self.edit_b, &row.detail, window, cx);
         set_input(&self.edit_c, &row.extra, window, cx);
@@ -1256,31 +1453,25 @@ impl VergeApp {
     }
 
     fn group_raw(&self, name: &str, cx: &gpui_kit::App) -> String {
-        let mut map = Mapping::new();
+        let mut map = self.editing_row_mapping();
         put(&mut map, "name", name);
-        put_list(&mut map, "use", &self.group_text("use", cx));
-        put(&mut map, "url", &self.group_text("url", cx));
-        put_status(&mut map, &self.group_text("expected-status", cx));
-        put_number(&mut map, "interval", &self.group_text("interval", cx));
-        put_number(&mut map, "timeout", &self.group_text("timeout", cx));
-        put_number(&mut map, "max-failed-times", &self.group_text("max-failed-times", cx));
-        put(&mut map, "interface-name", &self.group_text("interface-name", cx));
-        put_number(&mut map, "routing-mark", &self.group_text("routing-mark", cx));
-        put(&mut map, "filter", &self.group_text("filter", cx));
-        put(&mut map, "exclude-filter", &self.group_text("exclude-filter", cx));
-        put_list(&mut map, "exclude-type", &self.group_text("exclude-type", cx));
-        if self.marked("group-all") { map.insert(Value::String("include-all".into()), Value::Bool(true)); }
-        if self.marked("group-all-proxies") { map.insert(Value::String("include-all-proxies".into()), Value::Bool(true)); }
-        if self.marked("group-all-providers") { map.insert(Value::String("include-all-providers".into()), Value::Bool(true)); }
-        if self.marked("group-lazy") {
-            map.insert(Value::String("lazy".into()), Value::Bool(true));
-        }
-        if self.marked("group-udp") {
-            map.insert(Value::String("disable-udp".into()), Value::Bool(true));
-        }
-        if self.marked("group-hidden") {
-            map.insert(Value::String("hidden".into()), Value::Bool(true));
-        }
+        set_or_remove_list(&mut map, "use", &self.group_text("use", cx));
+        set_or_remove_text(&mut map, "url", &self.group_text("url", cx));
+        set_or_remove_status(&mut map, &self.group_text("expected-status", cx));
+        set_or_remove_number(&mut map, "interval", &self.group_text("interval", cx));
+        set_or_remove_number(&mut map, "timeout", &self.group_text("timeout", cx));
+        set_or_remove_number(&mut map, "max-failed-times", &self.group_text("max-failed-times", cx));
+        set_or_remove_text(&mut map, "interface-name", &self.group_text("interface-name", cx));
+        set_or_remove_number(&mut map, "routing-mark", &self.group_text("routing-mark", cx));
+        set_or_remove_text(&mut map, "filter", &self.group_text("filter", cx));
+        set_or_remove_text(&mut map, "exclude-filter", &self.group_text("exclude-filter", cx));
+        set_or_remove_list(&mut map, "exclude-type", &self.group_text("exclude-type", cx));
+        set_or_remove_bool(&mut map, "include-all", self.marked("group-all"));
+        set_or_remove_bool(&mut map, "include-all-proxies", self.marked("group-all-proxies"));
+        set_or_remove_bool(&mut map, "include-all-providers", self.marked("group-all-providers"));
+        set_or_remove_bool(&mut map, "lazy", self.marked("group-lazy"));
+        set_or_remove_bool(&mut map, "disable-udp", self.marked("group-udp"));
+        set_or_remove_bool(&mut map, "hidden", self.marked("group-hidden"));
         serde_yaml_ng::to_string(&Value::Mapping(map)).unwrap_or_default()
     }
 
@@ -1311,6 +1502,8 @@ impl VergeApp {
     }
 
     fn remove_editor_row(&mut self, index: usize) {
+        self.set_mark("editor-edit", "");
+        self.set_mark("editor-edit-bucket", "");
         let bucket = self.mark_text("editor-bucket");
         if bucket == "delete" {
             if index < self.editor_removed.len() {
@@ -1329,6 +1522,8 @@ impl VergeApp {
     }
 
     fn move_editor_row(&mut self, index: usize, up: bool) {
+        self.set_mark("editor-edit", "");
+        self.set_mark("editor-edit-bucket", "");
         let bucket = self.mark_text("editor-bucket");
         if bucket == "delete" {
             swap_strings(&mut self.editor_removed, index, up);
@@ -1345,15 +1540,30 @@ impl VergeApp {
         }
     }
 
-    fn save_editor(&mut self) {
+    fn save_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(uid) = self.viewer_uid.clone() else {
             self.toast(false, self.say("缺少订阅标识", "The profile identifier is missing"));
             return;
         };
-        let mut value = serde_yaml_ng::from_str::<Value>(&self.viewer_cache).unwrap_or(Value::Mapping(Mapping::new()));
-        if value.as_mapping().is_none() {
-            value = Value::Mapping(Mapping::new());
-        }
+        // Fail closed on unparseable existing YAML so saving never overwrites a broken profile with an empty mapping.
+        let mut value = if self.viewer_cache.trim().is_empty() {
+            Value::Mapping(Mapping::new())
+        } else {
+            match serde_yaml_ng::from_str::<Value>(&self.viewer_cache) {
+                Ok(Value::Null) => Value::Mapping(Mapping::new()),
+                Ok(v @ Value::Mapping(_)) => v,
+                Ok(_) | Err(_) => {
+                    self.toast(
+                        false,
+                        self.say(
+                            "原配置 YAML 解析失败，已中止保存以防覆盖原文件",
+                            "Existing YAML could not be parsed; save aborted to prevent overwriting the file",
+                        ),
+                    );
+                    return;
+                }
+            }
+        };
         let root = value.as_mapping_mut().expect("mapping");
         let kind = self.mark_text("profile-editor");
         let merge = self.mark_text("editor-shape") == "merge";
@@ -1382,12 +1592,10 @@ impl VergeApp {
         }
         match serde_yaml_ng::to_string(&value) {
             Ok(body) => {
-                let current = uid == "Merge" || uid == "Script" || self.snap.profiles.iter().any(|item| item.current && (item.uid == uid || item.option.merge == uid || item.option.script == uid || item.option.rules == uid || item.option.proxies == uid || item.option.groups == uid));
+                // `Cmd::SaveProfileFile` already refreshes and reloads the runtime when the file affects it.
                 self.viewer_cache = body.clone();
                 self.request(format!("profile:{uid}"), Cmd::SaveProfileFile { uid, body });
-                if current {
-                    self.request("reload", Cmd::ReloadRuntime);
-                }
+                self.reset_editor_form(window, cx);
                 self.close_viewer();
             }
             Err(_) => self.toast(false, self.say("保存订阅失败", "Failed to save profile")),
@@ -1433,7 +1641,15 @@ fn cache_stamp(cache: &str, uid: &str, kind: &str) -> String {
 }
 
 fn node_rows(name: &str, field: &str, port: &str, fallback: &str) -> Result<Vec<EditorRow>, String> {
-    let parts: Vec<&str> = field.split_whitespace().filter(|item| !item.is_empty()).collect();
+    let mut parts: Vec<&str> = Vec::new();
+    for line in field.lines().map(str::trim).filter(|item| !item.is_empty()) {
+        // Keep spaces inside a single URI's #fragment, while still supporting space-separated URIs on one line.
+        if line.matches("://").count() > 1 {
+            parts.extend(line.split_whitespace().filter(|item| !item.is_empty()));
+        } else {
+            parts.push(line);
+        }
+    }
     if parts.iter().any(|item| item.contains("://")) {
         let mut rows = Vec::new();
         for part in &parts {
@@ -1567,6 +1783,9 @@ fn vmess_row(text: &str, fragment: &str) -> Option<EditorRow> {
                 .unwrap_or_else(|| item.as_str().unwrap_or("").to_string())
         })
         .unwrap_or_default();
+    if !valid_port(&port) {
+        return None;
+    }
     let mut name = value.get("ps").and_then(|item| item.as_str()).unwrap_or("").to_string();
     if name.is_empty() {
         name = if fragment.is_empty() {
@@ -1614,10 +1833,12 @@ fn vmess_row(text: &str, fragment: &str) -> Option<EditorRow> {
 fn split_host_port(text: &str) -> Option<(String, String)> {
     if let Some(rest) = text.strip_prefix('[') {
         let (host, port) = rest.split_once("]:")?;
-        return Some((host.to_string(), port.to_string()));
+        let port = port.split('/').next().unwrap_or(port);
+        return (!host.is_empty() && valid_port(port)).then(|| (host.to_string(), port.to_string()));
     }
     let (host, port) = text.rsplit_once(':')?;
-    if host.is_empty() || port.is_empty() {
+    let port = port.split('/').next().unwrap_or(port);
+    if host.is_empty() || !valid_port(port) {
         None
     } else {
         Some((host.to_string(), port.to_string()))
@@ -1741,7 +1962,7 @@ fn split_rule(text: &str) -> Option<EditorRow> {
     if text.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    let parts = split_top_level_csv(text);
     let title = parts.first()?.to_string();
     if title == "MATCH" {
         return Some(EditorRow {
@@ -1771,6 +1992,29 @@ fn split_rule(text: &str) -> Option<EditorRow> {
             .join(","),
         raw: String::new(),
     })
+}
+
+fn split_top_level_csv(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(text[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
+fn valid_port(text: &str) -> bool {
+    text.trim().parse::<u16>().is_ok_and(|port| port > 0)
 }
 
 fn rule_text(row: &EditorRow) -> String {
@@ -1842,9 +2086,18 @@ fn put(map: &mut Mapping, key: &str, value: &str) {
     }
 }
 
-fn put_number(map: &mut Mapping, key: &str, value: &str) {
-    if value.is_empty() { return; }
-    if let Ok(number) = value.parse::<i64>() {
+fn set_or_remove_text(map: &mut Mapping, key: &str, value: &str) {
+    if value.is_empty() {
+        map.remove(Value::String(key.into()));
+    } else {
+        map.insert(Value::String(key.into()), Value::String(value.into()));
+    }
+}
+
+fn set_or_remove_number(map: &mut Mapping, key: &str, value: &str) {
+    if value.is_empty() {
+        map.remove(Value::String(key.into()));
+    } else if let Ok(number) = value.parse::<i64>() {
         map.insert(Value::String(key.into()), Value::from(number));
     } else {
         put(map, key, value);
@@ -1858,15 +2111,33 @@ fn put_list(map: &mut Mapping, key: &str, value: &str) {
     }
 }
 
-fn put_status(map: &mut Mapping, value: &str) {
-    if value.is_empty() { return; }
-    if value.contains(',') {
+fn set_or_remove_list(map: &mut Mapping, key: &str, value: &str) {
+    let items: Vec<Value> = value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(|item| Value::String(item.into())).collect();
+    if items.is_empty() {
+        map.remove(Value::String(key.into()));
+    } else {
+        map.insert(Value::String(key.into()), Value::Sequence(items));
+    }
+}
+
+fn set_or_remove_status(map: &mut Mapping, value: &str) {
+    if value.is_empty() {
+        map.remove(Value::String("expected-status".into()));
+    } else if value.contains(',') {
         let items: Vec<Value> = value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(|item| {
             item.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::String(item.into()))
         }).collect();
         map.insert(Value::String("expected-status".into()), Value::Sequence(items));
     } else {
-        put_number(map, "expected-status", value);
+        set_or_remove_number(map, "expected-status", value);
+    }
+}
+
+fn set_or_remove_bool(map: &mut Mapping, key: &str, on: bool) {
+    if on {
+        map.insert(Value::String(key.into()), Value::Bool(true));
+    } else {
+        map.remove(Value::String(key.into()));
     }
 }
 

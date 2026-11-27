@@ -96,18 +96,20 @@ pub fn lightweight() -> bool {
 }
 
 pub fn start(cmd_tx: Sender<Work>) -> watch::Sender<TraySnap> {
-    let (tx, rx) = watch::channel(TraySnap::default());
+    let initial = TraySnap {
+        show_icon: crate::store::Store::new().load().verge.enable_tray_icon,
+        ..TraySnap::default()
+    };
+    let (tx, rx) = watch::channel(initial);
     #[cfg(windows)]
     std::thread::Builder::new()
         .name("verge-tray".into())
         .spawn(move || windows::run(rx, cmd_tx))
         .ok();
     #[cfg(not(windows))]
-    std::thread::spawn(move || {
-        let mut rx = rx;
-        let _keep = cmd_tx;
-        while rx.changed().is_ok() {}
-    });
+    {
+        let _ = (rx, cmd_tx);
+    }
     tx
 }
 
@@ -174,11 +176,7 @@ pub fn from_snapshot(snap: &Snapshot) -> TraySnap {
         },
         groups,
         profiles,
-        version: if verge.version.is_empty() {
-            env!("CARGO_PKG_VERSION").into()
-        } else {
-            verge.version.clone()
-        },
+        version: env!("CARGO_PKG_VERSION").into(),
         env_text: env_text(verge),
         profile_name,
         auto_lite: verge.auto_lightweight,
@@ -345,6 +343,7 @@ mod windows {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
     use std::sync::mpsc::Sender;
+    use std::sync::{Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::{
@@ -361,13 +360,18 @@ mod windows {
 
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
+    const WM_CANCELMODE: u32 = 0x001F;
     const WM_CONTEXTMENU: u32 = 0x007B;
     const WM_TIMER: u32 = 0x0113;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_DPICHANGED: u32 = 0x02E0;
     const WM_NULL: u32 = 0;
     const WM_TRAY: u32 = 0x8000 + 21;
+    const WM_APP_SHOW_MAIN: u32 = 0x8000 + 42;
     const NIN_SELECT: u32 = 0x0400;
     const NIN_KEYSELECT: u32 = 0x0401;
 
@@ -386,6 +390,7 @@ mod windows {
     const TPM_RETURNCMD: u32 = 0x0100;
 
     const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTCOLOR: u32 = 0;
     const LR_LOADFROMFILE: u32 = 0x10;
     const SM_CXSMICON: i32 = 49;
     const SM_CYSMICON: i32 = 50;
@@ -393,14 +398,34 @@ mod windows {
     const GMEM_MOVEABLE: u32 = 2;
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
+    const ASFW_ANY: u32 = 0xFFFF_FFFF;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     static TRAY_HWND: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+    static SHUTDOWN_SYNC: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
     static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    static WM_VERGE_WAKE: AtomicU32 = AtomicU32::new(0);
+
+    fn shutdown_sync() -> &'static (Mutex<bool>, Condvar) {
+        SHUTDOWN_SYNC.get_or_init(|| (Mutex::new(false), Condvar::new()))
+    }
+
+    struct ShutdownNotify;
+
+    impl Drop for ShutdownNotify {
+        fn drop(&mut self) {
+            let (lock, cvar) = shutdown_sync();
+            let mut done = lock.lock().unwrap_or_else(|err| err.into_inner());
+            *done = true;
+            cvar.notify_all();
+        }
+    }
 
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterClassW(class: *const WndClass) -> u16;
+        fn UnregisterClassW(class: *const u16, instance: *mut core::ffi::c_void) -> i32;
         fn RegisterWindowMessageW(name: *const u16) -> u32;
         fn CreateWindowExW(
             ex: u32,
@@ -456,6 +481,9 @@ mod windows {
         fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd: i32) -> i32;
         fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
         fn IsIconic(hwnd: *mut core::ffi::c_void) -> i32;
+        fn GetForegroundWindow() -> *mut core::ffi::c_void;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+        fn AllowSetForegroundWindow(process_id: u32) -> i32;
         fn SetForegroundWindow(hwnd: *mut core::ffi::c_void) -> i32;
         fn BringWindowToTop(hwnd: *mut core::ffi::c_void) -> i32;
         fn CreatePopupMenu() -> *mut core::ffi::c_void;
@@ -482,6 +510,22 @@ mod windows {
             cx: i32,
             cy: i32,
             load: u32,
+        ) -> *mut core::ffi::c_void;
+        fn LookupIconIdFromDirectoryEx(
+            presbits: *const u8,
+            f_icon: i32,
+            cx_desired: i32,
+            cy_desired: i32,
+            flags: u32,
+        ) -> i32;
+        fn CreateIconFromResourceEx(
+            presbits: *const u8,
+            dw_res_size: u32,
+            f_icon: i32,
+            dw_ver: u32,
+            cx_desired: i32,
+            cy_desired: i32,
+            flags: u32,
         ) -> *mut core::ffi::c_void;
         fn GetSystemMetrics(index: i32) -> i32;
         fn DestroyIcon(icon: *mut core::ffi::c_void) -> i32;
@@ -524,8 +568,13 @@ mod windows {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcessId() -> u32;
+        fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
-        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn LoadLibraryExW(
+            name: *const u16,
+            file: *mut core::ffi::c_void,
+            flags: u32,
+        ) -> *mut core::ffi::c_void;
         fn GetProcAddress(
             module: *mut core::ffi::c_void,
             name: *const u8,
@@ -533,6 +582,7 @@ mod windows {
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
         fn GlobalLock(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
         fn GlobalUnlock(mem: *mut core::ffi::c_void) -> i32;
+        fn GlobalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
 
     #[repr(C)]
@@ -652,10 +702,27 @@ mod windows {
         SHUTDOWN.store(true, Ordering::SeqCst);
         let hwnd = TRAY_HWND.load(Ordering::SeqCst);
         if !hwnd.is_null() {
-            unsafe {
-                let data = notify(hwnd, std::ptr::null_mut(), "");
-                Shell_NotifyIconW(NIM_DELETE, &data);
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            let (lock, cvar) = shutdown_sync();
+            let mut done = lock.lock().unwrap_or_else(|err| err.into_inner());
+            if !*done {
+                // Keep NIM_DELETE strictly on the tray thread and wait up to 500ms for cleanup.
+                unsafe {
+                    PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while !*done {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (guard, timeout) = cvar
+                        .wait_timeout(done, remaining)
+                        .unwrap_or_else(|err| err.into_inner());
+                    done = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -667,6 +734,8 @@ mod windows {
             let instance = GetModuleHandleW(std::ptr::null());
             let taskbar_msg = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
             WM_TASKBAR_CREATED.store(taskbar_msg, Ordering::Relaxed);
+            let wake_msg = RegisterWindowMessageW(wide("ClashVergeGpuiWake").as_ptr());
+            WM_VERGE_WAKE.store(wake_msg, Ordering::Relaxed);
 
             let info = WndClass {
                 style: 0,
@@ -699,9 +768,17 @@ mod windows {
                 std::ptr::null_mut(),
             );
             if hwnd.is_null() {
+                UnregisterClassW(class.as_ptr(), instance);
                 return;
             }
+            let _notify = ShutdownNotify;
             TRAY_HWND.store(hwnd, Ordering::SeqCst);
+            if SHUTDOWN.load(Ordering::SeqCst) {
+                TRAY_HWND.store(std::ptr::null_mut(), Ordering::SeqCst);
+                DestroyWindow(hwnd);
+                UnregisterClassW(class.as_ptr(), instance);
+                return;
+            }
 
             let snap = rx.borrow().clone();
             apply_menu_theme(&snap.theme_mode);
@@ -710,7 +787,11 @@ mod windows {
             let controller = Box::new(Controller {
                 rx,
                 cmd_tx,
-                icon_stamp: icon_key(&snap),
+                icon_stamp: if icon.is_null() {
+                    String::new()
+                } else {
+                    icon_key(&snap)
+                },
                 theme_stamp: snap.theme_mode.clone(),
                 snap,
                 icon,
@@ -738,9 +819,12 @@ mod windows {
                 DispatchMessageW(&message);
             }
 
-            KillTimer(hwnd, TIMER_SYNC);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            TRAY_HWND.store(std::ptr::null_mut(), Ordering::SeqCst);
+            if !TRAY_HWND
+                .swap(std::ptr::null_mut(), Ordering::SeqCst)
+                .is_null()
+            {
+                DestroyWindow(hwnd);
+            }
             let mut boxed = Box::from_raw(ptr);
             if boxed.added {
                 let data = notify(hwnd, std::ptr::null_mut(), "");
@@ -751,6 +835,7 @@ mod windows {
                 DestroyIcon(boxed.icon);
                 boxed.icon = std::ptr::null_mut();
             }
+            UnregisterClassW(class.as_ptr(), instance);
         }
     }
 
@@ -761,6 +846,7 @@ mod windows {
         lparam: isize,
     ) -> isize {
         let taskbar_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+        let wake_msg = WM_VERGE_WAKE.load(Ordering::Relaxed);
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Controller;
 
         if taskbar_msg != 0 && msg == taskbar_msg {
@@ -770,8 +856,44 @@ mod windows {
             }
             return 0;
         }
+        if wake_msg != 0 && msg == wake_msg {
+            show_main();
+            return 0;
+        }
 
         match msg {
+            WM_APP_SHOW_MAIN => {
+                show_main();
+                0
+            }
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    SHUTDOWN.store(true, Ordering::SeqCst);
+                    crate::bridge::reset_os_proxy_sync();
+                    let data = notify(hwnd, std::ptr::null_mut(), "");
+                    Shell_NotifyIconW(NIM_DELETE, &data);
+                    if !ptr.is_null() {
+                        (&mut *ptr).added = false;
+                    }
+                }
+                0
+            }
+            WM_DPICHANGED => {
+                if !ptr.is_null() {
+                    let state = &mut *ptr;
+                    let next = load_icon(&state.snap);
+                    if !next.is_null() {
+                        state.added = sync_icon(hwnd, &state.snap, next, state.added);
+                        if !state.icon.is_null() && state.icon != next {
+                            DestroyIcon(state.icon);
+                        }
+                        state.icon = next;
+                        state.icon_stamp = icon_key(&state.snap);
+                    }
+                }
+                0
+            }
             WM_TIMER if wparam == TIMER_SYNC => {
                 if SHUTDOWN.load(Ordering::SeqCst) {
                     DestroyWindow(hwnd);
@@ -799,15 +921,22 @@ mod windows {
                             && state.snap.tray_event == "tray_menu");
                     let want_left = !want_menu
                         && (event == WM_LBUTTONUP
-                            || event == WM_LBUTTONDBLCLK
                             || event == NIN_SELECT
                             || event == NIN_KEYSELECT);
-                    if want_menu {
+                    if event == WM_LBUTTONDBLCLK {
+                        // Ignore double-click and absorb its trailing WM_LBUTTONUP so proxy/TUN never toggles twice.
+                        state.last_click_at = Instant::now();
+                        (false, false)
+                    } else if want_menu {
                         if state.menu_open
                             || state.last_menu_at.elapsed() < Duration::from_millis(180)
                         {
                             (false, false)
                         } else {
+                            if state.snap.theme_mode != state.theme_stamp {
+                                apply_menu_theme(&state.snap.theme_mode);
+                                state.theme_stamp = state.snap.theme_mode.clone();
+                            }
                             state.menu_open = true;
                             state.last_menu_at = Instant::now();
                             (true, false)
@@ -831,16 +960,25 @@ mod windows {
                         let state = &*ptr;
                         (state.snap.clone(), state.cmd_tx.clone())
                     };
-                    apply_menu_theme(&snap.theme_mode);
                     let act = popup(hwnd, &snap);
                     let current_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Controller;
-                    if !current_ptr.is_null() {
+                    let latest_snap = if !current_ptr.is_null() {
                         let state = &mut *current_ptr;
                         state.menu_open = false;
                         state.last_menu_at = Instant::now();
-                    }
+                        if state.rx.has_changed().unwrap_or(false) {
+                            sync_controller(hwnd, state);
+                        }
+                        if state.snap.theme_mode != state.theme_stamp {
+                            apply_menu_theme(&state.snap.theme_mode);
+                            state.theme_stamp = state.snap.theme_mode.clone();
+                        }
+                        state.snap.clone()
+                    } else {
+                        snap
+                    };
                     if let Some(act) = act {
-                        dispatch(&cmd_tx, &snap, act);
+                        dispatch(&cmd_tx, &latest_snap, act);
                     }
                 } else if do_left {
                     let (snap, cmd_tx) = {
@@ -852,10 +990,25 @@ mod windows {
                 0
             }
             WM_CLOSE => {
+                // External WM_CLOSE (e.g. from installer) triggers a full graceful quit.
+                if !SHUTDOWN.load(Ordering::SeqCst) && !ptr.is_null() {
+                    let state = &*ptr;
+                    if state
+                        .cmd_tx
+                        .send(Work {
+                            job: None,
+                            cmd: Cmd::Quit,
+                        })
+                        .is_ok()
+                    {
+                        return 0;
+                    }
+                }
                 DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd, TIMER_SYNC);
                 if !ptr.is_null() {
                     let state = &mut *ptr;
                     if state.added {
@@ -864,6 +1017,8 @@ mod windows {
                         state.added = false;
                     }
                 }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                TRAY_HWND.store(std::ptr::null_mut(), Ordering::SeqCst);
                 PostQuitMessage(0);
                 0
             }
@@ -874,53 +1029,99 @@ mod windows {
     unsafe fn sync_controller(hwnd: *mut core::ffi::c_void, state: &mut Controller) {
         if state.rx.has_changed().unwrap_or(false) {
             state.snap = state.rx.borrow_and_update().clone();
-            if state.snap.theme_mode != state.theme_stamp {
+            if !state.menu_open && state.snap.theme_mode != state.theme_stamp {
                 apply_menu_theme(&state.snap.theme_mode);
                 state.theme_stamp = state.snap.theme_mode.clone();
             }
             let next_key = icon_key(&state.snap);
             if next_key != state.icon_stamp {
                 let next = load_icon(&state.snap);
-                state.added = sync_icon(hwnd, &state.snap, next, state.added);
-                if !state.icon.is_null() && state.icon != next {
-                    DestroyIcon(state.icon);
+                if !next.is_null() {
+                    state.added = sync_icon(hwnd, &state.snap, next, state.added);
+                    if !state.icon.is_null() && state.icon != next {
+                        DestroyIcon(state.icon);
+                    }
+                    state.icon = next;
+                    state.icon_stamp = next_key;
+                } else {
+                    state.added = sync_icon(hwnd, &state.snap, state.icon, state.added);
                 }
-                state.icon = next;
-                state.icon_stamp = next_key;
             } else {
                 state.added = sync_icon(hwnd, &state.snap, state.icon, state.added);
             }
             state.tip_at = Instant::now();
-        } else if state.snap.show_speed && state.tip_at.elapsed() >= Duration::from_secs(1) {
-            state.added = sync_icon(hwnd, &state.snap, state.icon, state.added);
-            state.tip_at = Instant::now();
+        } else {
+            if !state.menu_open && state.snap.theme_mode != state.theme_stamp {
+                apply_menu_theme(&state.snap.theme_mode);
+                state.theme_stamp = state.snap.theme_mode.clone();
+            }
+            if state.snap.show_speed && state.tip_at.elapsed() >= Duration::from_secs(1) {
+                state.added = sync_icon(hwnd, &state.snap, state.icon, state.added);
+                state.tip_at = Instant::now();
+            }
         }
         tick_lightweight(&state.snap);
     }
 
+    struct UxThemeFns {
+        set_preferred_app_mode: Option<unsafe extern "system" fn(i32) -> i32>,
+        flush_menu_themes: Option<unsafe extern "system" fn()>,
+    }
+
+    static UXTHEME: OnceLock<UxThemeFns> = OnceLock::new();
+
+    unsafe fn uxtheme_fns() -> &'static UxThemeFns {
+        UXTHEME.get_or_init(|| unsafe {
+            let dll = wide("uxtheme.dll");
+            let module = LoadLibraryExW(
+                dll.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if module.is_null() {
+                return UxThemeFns {
+                    set_preferred_app_mode: None,
+                    flush_menu_themes: None,
+                };
+            }
+            // uxtheme.dll undocumented ordinals (Windows 10 1903+ / Windows 11):
+            // #135 SetPreferredAppMode(0=Default, 1=AllowDark, 2=ForceDark, 3=ForceLight)
+            // #136 FlushMenuThemes()
+            let set_mode = GetProcAddress(module, 135usize as *const u8);
+            let flush = GetProcAddress(module, 136usize as *const u8);
+            UxThemeFns {
+                set_preferred_app_mode: if set_mode.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<
+                        *mut core::ffi::c_void,
+                        unsafe extern "system" fn(i32) -> i32,
+                    >(set_mode))
+                },
+                flush_menu_themes: if flush.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<
+                        *mut core::ffi::c_void,
+                        unsafe extern "system" fn(),
+                    >(flush))
+                },
+            }
+        })
+    }
+
     unsafe fn apply_menu_theme(theme_mode: &str) {
-        let dll = wide("uxtheme.dll");
-        let module = LoadLibraryW(dll.as_ptr());
-        if module.is_null() {
-            return;
-        }
-        // uxtheme.dll undocumented ordinals (Windows 10 1903+ / Windows 11):
-        // #135 SetPreferredAppMode(0=Default, 1=AllowDark, 2=ForceDark, 3=ForceLight)
-        // #136 FlushMenuThemes()
-        let set_mode = GetProcAddress(module, 135usize as *const u8);
-        if !set_mode.is_null() {
-            let func: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
+        let fns = uxtheme_fns();
+        if let Some(set_mode) = fns.set_preferred_app_mode {
             let mode = match theme_mode {
                 "dark" => 2,
                 "light" => 3,
                 _ => 1,
             };
-            let _ = func(mode);
+            let _ = set_mode(mode);
         }
-        let flush = GetProcAddress(module, 136usize as *const u8);
-        if !flush.is_null() {
-            let func: unsafe extern "system" fn() = std::mem::transmute(flush);
-            func();
+        if let Some(flush) = fns.flush_menu_themes {
+            flush();
         }
     }
 
@@ -965,7 +1166,7 @@ mod windows {
                 return;
             }
             Act::Version => {
-                copy_text(&format!("v{}", snap.version));
+                copy_text(&format!("v{}", snap.version.trim_start_matches(['v', 'V'])));
                 return;
             }
             Act::Quit => Cmd::Quit,
@@ -986,12 +1187,20 @@ mod windows {
     }
 
     fn escape_menu_text(text: &str) -> String {
-        text.replace('&', "&&")
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '&' => out.push_str("&&"),
+                '\t' | '\r' | '\n' | '\0' => out.push(' '),
+                other => out.push(other),
+            }
+        }
+        out
     }
 
     fn with_hotkey(label: String, hotkeys: &HashMap<String, String>, key: &str) -> String {
         if let Some(accel) = hotkeys.get(key) {
-            format!("{label}\t{accel}")
+            format!("{label}\t{}", escape_menu_text(accel))
         } else {
             label
         }
@@ -1347,7 +1556,7 @@ mod windows {
         icon: *mut core::ffi::c_void,
         added: bool,
     ) -> bool {
-        if !snap.show_icon || icon.is_null() {
+        if SHUTDOWN.load(Ordering::SeqCst) || !snap.show_icon || icon.is_null() {
             if added {
                 let data = notify(hwnd, std::ptr::null_mut(), "");
                 Shell_NotifyIconW(NIM_DELETE, &data);
@@ -1367,6 +1576,28 @@ mod windows {
         }
     }
 
+    fn truncate_utf16(text: &str, max_units: usize) -> String {
+        let cleaned = text.replace(['\r', '\n', '\0'], " ");
+        if cleaned.encode_utf16().count() <= max_units {
+            return cleaned;
+        }
+        let limit = max_units.saturating_sub(1);
+        let mut out = String::new();
+        let mut units = 0usize;
+        for ch in cleaned.chars() {
+            let need = ch.len_utf16();
+            if units + need > limit {
+                break;
+            }
+            out.push(ch);
+            units += need;
+        }
+        if max_units > 0 {
+            out.push('…');
+        }
+        out
+    }
+
     fn tip(snap: &TraySnap) -> String {
         let on = say(snap, "开启", "on");
         let off = say(snap, "关闭", "off");
@@ -1375,7 +1606,7 @@ mod windows {
         let profile = if snap.profile_name.is_empty() {
             say(snap, "无", "None")
         } else {
-            snap.profile_name.clone()
+            truncate_utf16(&snap.profile_name, 32)
         };
         let mut text = format!(
             "Clash Verge {}\n{}: {sys}\n{}: {tun}\n{}: {profile}",
@@ -1416,9 +1647,17 @@ mod windows {
             guid: [0; 16],
             balloon: std::ptr::null_mut(),
         };
-        for (slot, unit) in data.tip.iter_mut().zip(tip_text.encode_utf16().take(127)) {
-            *slot = unit;
+        let mut len = 0usize;
+        let mut buf = [0u16; 2];
+        for ch in tip_text.chars() {
+            let encoded = ch.encode_utf16(&mut buf);
+            if len + encoded.len() > 127 {
+                break;
+            }
+            data.tip[len..len + encoded.len()].copy_from_slice(encoded);
+            len += encoded.len();
         }
+        data.tip[len] = 0;
         data
     }
 
@@ -1446,11 +1685,94 @@ mod windows {
             "sysproxy" => include_bytes!("../../src-tauri/icons/tray-icon-sys.ico"),
             _ => include_bytes!("../../src-tauri/icons/tray-icon.ico"),
         };
-        let path = std::env::temp_dir().join(format!("clash-verge-gpui-tray-{kind}.ico"));
-        if std::fs::read(&path).ok().as_deref() != Some(bytes) {
-            let _ = std::fs::write(&path, bytes);
+        if let Some(icon) = icon_from_ico_bytes(bytes) {
+            return icon;
         }
-        icon_from_path(&path).unwrap_or(std::ptr::null_mut())
+        // Fallback to the executable's embedded icon resource (ID 1) without writing to disk.
+        unsafe {
+            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            LoadImageW(
+                GetModuleHandleW(std::ptr::null()),
+                1usize as *const u16,
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            )
+        }
+    }
+
+    fn icon_from_ico_bytes(bytes: &[u8]) -> Option<*mut core::ffi::c_void> {
+        if bytes.len() < 6 {
+            return None;
+        }
+        let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let kind = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        if reserved != 0 || kind != 1 || count == 0 {
+            return None;
+        }
+        let dir_end = 6usize.checked_add(count.checked_mul(16)?)?;
+        if bytes.len() < dir_end {
+            return None;
+        }
+
+        // LookupIconIdFromDirectoryEx parses RT_GROUP_ICON (14-byte GRPICONDIRENTRY
+        // ending with 16-bit nID), not file ICONDIRENTRY (16-byte ending with 32-bit offset).
+        let mut grp = Vec::with_capacity(6 + count * 14);
+        grp.extend_from_slice(&bytes[..6]);
+        for idx in 0..count {
+            let entry = &bytes[6 + idx * 16..6 + (idx + 1) * 16];
+            grp.extend_from_slice(&entry[..12]);
+            grp.extend_from_slice(&((idx + 1) as u16).to_le_bytes());
+        }
+
+        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+        let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+        let selected = unsafe {
+            LookupIconIdFromDirectoryEx(grp.as_ptr(), 1, cx, cy, LR_DEFAULTCOLOR)
+        };
+        if selected > 0
+            && (selected as usize) <= count
+            && let Some(icon) = create_ico_entry(bytes, selected as usize - 1, cx, cy)
+        {
+            return Some(icon);
+        }
+
+        for idx in 0..count {
+            if let Some(icon) = create_ico_entry(bytes, idx, cx, cy) {
+                return Some(icon);
+            }
+        }
+        None
+    }
+
+    fn create_ico_entry(
+        bytes: &[u8],
+        idx: usize,
+        cx: i32,
+        cy: i32,
+    ) -> Option<*mut core::ffi::c_void> {
+        let entry = &bytes[6 + idx * 16..6 + (idx + 1) * 16];
+        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        let end = offset.checked_add(size)?;
+        if size == 0 || end > bytes.len() {
+            return None;
+        }
+        let icon = unsafe {
+            CreateIconFromResourceEx(
+                bytes[offset..end].as_ptr(),
+                size as u32,
+                1,
+                0x0003_0000,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            )
+        };
+        if icon.is_null() { None } else { Some(icon) }
     }
 
     fn find_custom(kind: &str) -> Option<PathBuf> {
@@ -1501,50 +1823,156 @@ mod windows {
     }
 
     fn icon_from_png(path: &Path) -> Option<*mut core::ffi::c_void> {
+        const MAX_DIM: u32 = 2048;
+
         let file = std::fs::File::open(path).ok()?;
         let mut decoder = png::Decoder::new(file);
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder.read_info().ok()?;
+        {
+            let header = reader.info();
+            if header.width == 0
+                || header.height == 0
+                || header.width > MAX_DIM
+                || header.height > MAX_DIM
+            {
+                return None;
+            }
+        }
         let mut buf = vec![0; reader.output_buffer_size()];
         let info = reader.next_frame(&mut buf).ok()?;
+        if info.width == 0 || info.height == 0 || info.width > MAX_DIM || info.height > MAX_DIM {
+            return None;
+        }
         let bytes = &buf[..info.buffer_size()];
-        let channels = match info.color_type {
+        let channels: usize = match info.color_type {
             png::ColorType::Grayscale => 1,
             png::ColorType::GrayscaleAlpha => 2,
             png::ColorType::Rgb => 3,
             png::ColorType::Rgba => 4,
             _ => return None,
         };
-        let width = info.width.min(64) as i32;
-        let height = info.height.min(64) as i32;
-        if width <= 0 || height <= 0 {
-            return None;
-        }
-        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-        for y in 0..height {
-            for x in 0..width {
-                let sx = x as u32 * info.width / width as u32;
-                let sy = y as u32 * info.height / height as u32;
-                let index = ((sy * info.width + sx) * channels as u32) as usize;
-                let sample = |offset: usize, fallback: u8| {
-                    bytes.get(index + offset).copied().unwrap_or(fallback)
-                };
-                let (r, g, b, a) = match channels {
-                    1 => {
-                        let v = sample(0, 0);
-                        (v, v, v, 255)
+
+        let src_w = info.width;
+        let src_h = info.height;
+        let target_w = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 256) as u32;
+        let target_h = unsafe { GetSystemMetrics(SM_CYSMICON) }.clamp(16, 256) as u32;
+        let scale = (target_w as f64 / src_w as f64).min(target_h as f64 / src_h as f64);
+        let draw_w = ((src_w as f64 * scale).round() as u32).clamp(1, target_w);
+        let draw_h = ((src_h as f64 * scale).round() as u32).clamp(1, target_h);
+        let off_x = (target_w - draw_w) / 2;
+        let off_y = (target_h - draw_h) / 2;
+
+        let premul = |c: u8, a: u8| -> u8 { ((c as u32 * a as u32 + 127) / 255) as u8 };
+        let sample_premul = |x: u32, y: u32| -> [f64; 4] {
+            let index = (y as usize * src_w as usize + x as usize) * channels;
+            let sample = |offset: usize, fallback: u8| {
+                bytes.get(index + offset).copied().unwrap_or(fallback)
+            };
+            let (r, g, b, a) = match channels {
+                1 => {
+                    let v = sample(0, 0);
+                    (v, v, v, 255)
+                }
+                2 => {
+                    let v = sample(0, 0);
+                    (v, v, v, sample(1, 255))
+                }
+                3 => (sample(0, 0), sample(1, 0), sample(2, 0), 255),
+                _ => (sample(0, 0), sample(1, 0), sample(2, 0), sample(3, 255)),
+            };
+            [
+                premul(r, a) as f64,
+                premul(g, a) as f64,
+                premul(b, a) as f64,
+                a as f64,
+            ]
+        };
+
+        let mut bgra = vec![0u8; (target_w as usize) * (target_h as usize) * 4];
+        let downsample = src_w > draw_w || src_h > draw_h;
+
+        for dy in 0..draw_h {
+            for dx in 0..draw_w {
+                let [r, g, b, a] = if downsample {
+                    let x0 = dx as f64 * src_w as f64 / draw_w as f64;
+                    let x1 = (dx + 1) as f64 * src_w as f64 / draw_w as f64;
+                    let y0 = dy as f64 * src_h as f64 / draw_h as f64;
+                    let y1 = (dy + 1) as f64 * src_h as f64 / draw_h as f64;
+                    let ix0 = x0.floor() as u32;
+                    let ix1 = (x1.ceil() as u32).min(src_w);
+                    let iy0 = y0.floor() as u32;
+                    let iy1 = (y1.ceil() as u32).min(src_h);
+                    let mut acc = [0.0f64; 4];
+                    let mut weight_sum = 0.0f64;
+                    for iy in iy0..iy1 {
+                        let wy = ((iy + 1) as f64).min(y1) - (iy as f64).max(y0);
+                        if wy <= 0.0 {
+                            continue;
+                        }
+                        for ix in ix0..ix1 {
+                            let wx = ((ix + 1) as f64).min(x1) - (ix as f64).max(x0);
+                            if wx <= 0.0 {
+                                continue;
+                            }
+                            let w = wx * wy;
+                            let p = sample_premul(ix, iy);
+                            acc[0] += p[0] * w;
+                            acc[1] += p[1] * w;
+                            acc[2] += p[2] * w;
+                            acc[3] += p[3] * w;
+                            weight_sum += w;
+                        }
                     }
-                    2 => {
-                        let v = sample(0, 0);
-                        (v, v, v, sample(1, 255))
+                    if weight_sum > 0.0 {
+                        [
+                            acc[0] / weight_sum,
+                            acc[1] / weight_sum,
+                            acc[2] / weight_sum,
+                            acc[3] / weight_sum,
+                        ]
+                    } else {
+                        [0.0; 4]
                     }
-                    3 => (sample(0, 0), sample(1, 0), sample(2, 0), 255),
-                    _ => (sample(0, 0), sample(1, 0), sample(2, 0), sample(3, 255)),
+                } else {
+                    let sx = ((dx as f64 + 0.5) * src_w as f64 / draw_w as f64 - 0.5)
+                        .clamp(0.0, (src_w - 1) as f64);
+                    let sy = ((dy as f64 + 0.5) * src_h as f64 / draw_h as f64 - 0.5)
+                        .clamp(0.0, (src_h - 1) as f64);
+                    let x0 = sx.floor() as u32;
+                    let y0 = sy.floor() as u32;
+                    let x1 = (x0 + 1).min(src_w - 1);
+                    let y1 = (y0 + 1).min(src_h - 1);
+                    let fx = sx - x0 as f64;
+                    let fy = sy - y0 as f64;
+                    let p00 = sample_premul(x0, y0);
+                    let p10 = sample_premul(x1, y0);
+                    let p01 = sample_premul(x0, y1);
+                    let p11 = sample_premul(x1, y1);
+                    let w00 = (1.0 - fx) * (1.0 - fy);
+                    let w10 = fx * (1.0 - fy);
+                    let w01 = (1.0 - fx) * fy;
+                    let w11 = fx * fy;
+                    [
+                        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+                        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+                        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+                        p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+                    ]
                 };
-                bgra.extend_from_slice(&[b, g, r, a]);
+
+                let out_a = a.round().clamp(0.0, 255.0) as u8;
+                let out_r = (r.round().clamp(0.0, 255.0) as u8).min(out_a);
+                let out_g = (g.round().clamp(0.0, 255.0) as u8).min(out_a);
+                let out_b = (b.round().clamp(0.0, 255.0) as u8).min(out_a);
+                let dst = (((off_y + dy) * target_w + (off_x + dx)) * 4) as usize;
+                bgra[dst] = out_b;
+                bgra[dst + 1] = out_g;
+                bgra[dst + 2] = out_r;
+                bgra[dst + 3] = out_a;
             }
         }
-        unsafe { hicon_bgra(width, height, &bgra) }
+        unsafe { hicon_bgra(target_w as i32, target_h as i32, &bgra) }
     }
 
     unsafe fn hicon_bgra(
@@ -1584,7 +2012,14 @@ mod windows {
             bits,
             bgra.len().min((width * height * 4) as usize),
         );
-        let mask = CreateBitmap(width, height, 1, 1, std::ptr::null());
+        // 1-bpp CreateBitmap scanlines must be WORD-aligned (2-byte multiples).
+        let mask_stride = (width as usize).div_ceil(16) * 2;
+        let mask_bits = vec![0u8; mask_stride * height as usize];
+        let mask = CreateBitmap(width, height, 1, 1, mask_bits.as_ptr());
+        if mask.is_null() {
+            DeleteObject(color);
+            return None;
+        }
         let icon = CreateIconIndirect(&IconInfo {
             icon: 1,
             x_hot: 0,
@@ -1593,9 +2028,7 @@ mod windows {
             color,
         });
         DeleteObject(color);
-        if !mask.is_null() {
-            DeleteObject(mask);
-        }
+        DeleteObject(mask);
         if icon.is_null() { None } else { Some(icon) }
     }
 
@@ -1622,8 +2055,40 @@ mod windows {
                 SW_SHOW
             };
             ShowWindow(hwnd, cmd);
+            AllowSetForegroundWindow(ASFW_ANY);
             BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
+            if SetForegroundWindow(hwnd) != 0 {
+                return;
+            }
+
+            // Retry foreground activation by attaching input queues when Windows'
+            // foreground lock blocks a background thread from raising the window.
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            };
+            let cur_tid = GetCurrentThreadId();
+            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            ShowWindow(hwnd, cmd);
+            BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+
+            if attached_target {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
         }
     }
 
@@ -1710,18 +2175,29 @@ mod windows {
 
     fn copy_text(text: &str) {
         let units = wide(text);
+        let Some(bytes) = units.len().checked_mul(std::mem::size_of::<u16>()) else {
+            return;
+        };
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            let owner = TRAY_HWND.load(Ordering::Relaxed);
+            if OpenClipboard(owner) == 0 {
                 return;
             }
-            EmptyClipboard();
-            let mem = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return;
+            }
+            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
             if !mem.is_null() {
                 let locked = GlobalLock(mem) as *mut u16;
-                if !locked.is_null() {
+                if locked.is_null() {
+                    GlobalFree(mem);
+                } else {
                     std::ptr::copy_nonoverlapping(units.as_ptr(), locked, units.len());
                     GlobalUnlock(mem);
-                    let _ = SetClipboardData(CF_UNICODETEXT, mem);
+                    if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+                        GlobalFree(mem);
+                    }
                 }
             }
             CloseClipboard();

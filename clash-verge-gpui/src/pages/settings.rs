@@ -22,6 +22,14 @@ use gpui_kit::{
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+const LITE_DELAY_CHOICES: [(&str, &str, &str, i64); 5] = [
+    ("lite-5", "5 分钟", "5 min", 5),
+    ("lite-10", "10 分钟", "10 min", 10),
+    ("lite-15", "15 分钟", "15 min", 15),
+    ("lite-30", "30 分钟", "30 min", 30),
+    ("lite-60", "60 分钟", "60 min", 60),
+];
+
 #[derive(Clone, Copy)]
 enum SearchTarget {
     Panel(&'static str),
@@ -487,7 +495,7 @@ const SETTINGS_CATALOG: &[SearchEntry] = &[
         section_en: "Verge Advanced",
         path_zh: "Verge 高级设置",
         path_en: "Verge Advanced",
-        keywords: "check update download release version diagnostics devtools quit 检查更新 下载 版本 诊断 开发者工具 退出",
+        keywords: "check update download release version diagnostics quit 检查更新 下载 版本 诊断 退出",
         icon: IconName::Download,
         target: SearchTarget::Section("advanced"),
         platform: None,
@@ -499,7 +507,7 @@ impl VergeApp {
         let query = self.settings_query.trim().to_string();
         let has_query = !query.is_empty();
 
-        let search_input = div().w(px(240.)).child(
+        let search_input = div().w(px(210.)).child(
             Input::new(&self.settings_search_input)
                 .small()
                 .prefix(Icon::new(IconName::Search).xsmall().text_color(subtle(cx)))
@@ -520,7 +528,7 @@ impl VergeApp {
         );
 
         let actions = h_flex()
-            .gap_2()
+            .gap_1()
             .items_center()
             .child(search_input)
             .child(
@@ -528,7 +536,7 @@ impl VergeApp {
                     .ghost()
                     .small()
                     .icon(IconName::BookOpen)
-                    .label(self.say("使用手册", "Manual"))
+                    .tooltip(self.say("使用手册", "Manual"))
                     .on_click(|_, _, _| open_url("https://clash-verge-rev.github.io/index.html")),
             )
             .child(
@@ -536,7 +544,7 @@ impl VergeApp {
                     .ghost()
                     .small()
                     .icon(IconName::Send)
-                    .label("Telegram")
+                    .tooltip("Telegram")
                     .on_click(|_, _, _| open_url("https://t.me/clash_verge_re")),
             )
             .child(
@@ -544,12 +552,17 @@ impl VergeApp {
                     .ghost()
                     .small()
                     .icon(IconName::Github)
-                    .label("GitHub")
+                    .tooltip("GitHub")
                     .on_click(|_, _, _| open_url("https://github.com/clash-verge-rev/clash-verge-rev")),
             );
 
         let panel = self.mark_text("settings-panel");
+        // Release modal draft caches when closed (including via Escape in app.rs).
+        if panel.is_empty() {
+            self.clear_panel_drafts();
+        }
         let dns_confirm = self.mark_text("dns-confirm");
+        let action_confirm = self.mark_text("settings-confirm");
 
         let body = v_flex()
             .w_full()
@@ -592,6 +605,11 @@ impl VergeApp {
         } else {
             Some(self.dns_confirm_modal(&dns_confirm, cx))
         };
+        let confirm_modal = if action_confirm.is_empty() {
+            None
+        } else {
+            Some(self.settings_confirm_modal(&action_confirm, cx))
+        };
 
         div()
             .relative()
@@ -601,6 +619,37 @@ impl VergeApp {
             .child(page)
             .children(panel_modal)
             .children(dns_modal)
+            .children(confirm_modal)
+    }
+
+    fn clear_panel_drafts(&mut self) {
+        if self.marked("hotkey-rec") || !self.hotkey_keys.is_empty() {
+            self.set_mark("hotkey-rec", "0");
+            self.hotkey_keys.clear();
+        }
+        if self.marked("dns-ready") || !self.dns_inputs.is_empty() || !self.dns_flags.is_empty() {
+            self.marks.remove("dns-ready");
+            self.marks.remove("dns-reset");
+            self.dns_inputs.clear();
+            self.dns_flags.clear();
+        }
+        if self.marked("theme-ready") || !self.theme_inputs.is_empty() || self.theme_css.is_some() {
+            self.marks.remove("theme-ready");
+            self.theme_inputs.clear();
+            self.theme_css = None;
+        }
+        self.marks.remove("panel-seeded");
+        self.marks.remove("controller-ready");
+        self.marks.remove("controller-on");
+        self.marks.remove("cors-ready");
+        self.marks.remove("cors-private");
+        self.marks.remove("secret-masked");
+        self.marks.remove("webdav-pass-masked");
+    }
+
+    fn close_settings_panel(&mut self) {
+        self.set_mark("settings-panel", "");
+        self.clear_panel_drafts();
     }
 
     fn settings_search_results(&mut self, query: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -1030,6 +1079,163 @@ impl VergeApp {
         )
     }
 
+    fn settings_confirm_modal(&mut self, action: &str, cx: &mut Context<Self>) -> AnyElement {
+        let target = self.mark_text("settings-confirm-target");
+        let english = self.en();
+        let (title, desc, confirm_label): (&str, String, &str) = match action {
+            "service-uninstall" => (
+                self.say("卸载服务", "Uninstall Service"),
+                self.say(
+                    "卸载系统服务后，TUN 虚拟网卡模式将无法在非管理员权限下运行，核心将退回 Sidecar 模式。确定要继续吗？",
+                    "Uninstalling the system service disables non-admin TUN mode and falls back to Sidecar mode. Continue?",
+                )
+                .to_string(),
+                self.say("确认卸载", "Uninstall"),
+            ),
+            "backup-restore" => (
+                self.say("恢复本地备份", "Restore Local Backup"),
+                if english {
+                    format!(
+                        "Restore \"{target}\"? This will overwrite your current configuration and profiles and cannot be undone."
+                    )
+                } else {
+                    format!(
+                        "确定要使用本地备份“{target}”恢复吗？这会覆盖当前的全部配置与订阅文件，且无法撤销。"
+                    )
+                },
+                self.say("确认恢复", "Restore"),
+            ),
+            "backup-delete" => (
+                self.say("删除本地备份", "Delete Local Backup"),
+                if english {
+                    format!("Permanently delete local backup \"{target}\"? This cannot be undone.")
+                } else {
+                    format!("确定要永久删除本地备份“{target}”吗？此操作无法撤销。")
+                },
+                self.say("确认删除", "Delete"),
+            ),
+            "webdav-restore" => (
+                self.say("恢复 WebDAV 备份", "Restore WebDAV Backup"),
+                if english {
+                    format!(
+                        "Download and restore \"{target}\" from WebDAV? Your current configuration and profiles will be overwritten."
+                    )
+                } else {
+                    format!(
+                        "确定要从 WebDAV 恢复备份“{target}”吗？这会覆盖当前的全部配置与订阅文件。"
+                    )
+                },
+                self.say("确认恢复", "Restore"),
+            ),
+            _ => (
+                self.say("删除 WebDAV 备份", "Delete WebDAV Backup"),
+                if english {
+                    format!(
+                        "Permanently delete \"{target}\" from the WebDAV server? This cannot be undone."
+                    )
+                } else {
+                    format!("确定要从 WebDAV 服务器永久删除备份“{target}”吗？此操作无法撤销。")
+                },
+                self.say("确认删除", "Delete"),
+            ),
+        };
+
+        let body = v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                div()
+                    .w_full()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(danger_color().opacity(0.09))
+                    .border_1()
+                    .border_color(danger_color().opacity(0.32))
+                    .text_sm()
+                    .text_color(ink(cx))
+                    .whitespace_normal()
+                    .child(desc),
+            );
+
+        let action_owned = action.to_string();
+        let target_owned = target;
+        let footer = Some(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("settings-confirm-cancel")
+                        .small()
+                        .ghost()
+                        .label(self.say("取消", "Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.marks.remove("settings-confirm");
+                            this.marks.remove("settings-confirm-target");
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("settings-confirm-ok")
+                        .small()
+                        .danger()
+                        .label(confirm_label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match action_owned.as_str() {
+                                "service-uninstall" => {
+                                    this.request("service", Cmd::UninstallService);
+                                }
+                                "backup-restore" => {
+                                    this.request(
+                                        format!("backup:{target_owned}"),
+                                        Cmd::RestoreBackup(target_owned.clone()),
+                                    );
+                                }
+                                "backup-delete" => {
+                                    this.request(
+                                        format!("backup-del:{target_owned}"),
+                                        Cmd::DeleteBackup(target_owned.clone()),
+                                    );
+                                }
+                                "webdav-restore" => {
+                                    this.request(
+                                        format!("webdav:{target_owned}"),
+                                        Cmd::RestoreWebdav(target_owned.clone()),
+                                    );
+                                }
+                                "webdav-delete" => {
+                                    this.request(
+                                        format!("webdav-del:{target_owned}"),
+                                        Cmd::DeleteWebdav(target_owned.clone()),
+                                    );
+                                }
+                                _ => {}
+                            }
+                            this.marks.remove("settings-confirm");
+                            this.marks.remove("settings-confirm-target");
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
+
+        let on_close = cx.listener(|this, _: &(), _, cx| {
+            this.marks.remove("settings-confirm");
+            this.marks.remove("settings-confirm-target");
+            cx.notify();
+        });
+
+        modal_shell(
+            "settings-confirm",
+            440.0,
+            300.0,
+            title,
+            Some((IconName::TriangleAlert, danger_color())),
+            move |window, cx| on_close(&(), window, cx),
+            body,
+            footer,
+            cx,
+        )
+    }
+
     fn system_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let verge = self.snap.verge.clone();
         let (service_label, service_color) = if self.snap.service_running {
@@ -1087,7 +1293,12 @@ impl VergeApp {
                     menu = menu.item(PopupMenuItem::new(label.clone()).icon(*icon).on_click(
                         move |_, _, cx| {
                             app.update(cx, |this, cx| {
-                                this.request("service", cmd.clone());
+                                if matches!(cmd, Cmd::UninstallService) {
+                                    this.set_mark("settings-confirm", "service-uninstall");
+                                    this.set_mark("settings-confirm-target", "");
+                                } else {
+                                    this.request("service", cmd.clone());
+                                }
                                 cx.notify();
                             });
                         },
@@ -1926,20 +2137,6 @@ impl VergeApp {
                         }),
                     cx,
                 ))
-                .child(setting_row(
-                    self.say("开发者工具", "Developer Tools"),
-                    Button::new("devtools")
-                        .small()
-                        .outline()
-                        .icon(IconName::Terminal)
-                        .label(self.say("打开", "Open"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toast(true, this.say("日志目录已打开", "Opened the log folder"));
-                            this.send(Cmd::OpenDir(DirKind::Logs));
-                            cx.notify();
-                        })),
-                    cx,
-                ))
                 .child(row_divider(cx))
                 .child(setting_row(
                     self.say("自动进入轻量模式", "Auto Lightweight Mode"),
@@ -2052,12 +2249,62 @@ impl VergeApp {
             .into_any_element()
     }
 
+    fn sync_panel_inputs(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mark_text("panel-seeded") == id {
+            return;
+        }
+        self.clear_panel_drafts();
+        let verge = self.snap.verge.clone();
+        match id {
+            "ports" => {
+                set_input(&self.port_input, &verge.mixed_port.to_string(), window, cx);
+                set_input(&self.socks_input, &verge.socks_port.to_string(), window, cx);
+                set_input(&self.http_input, &verge.http_port.to_string(), window, cx);
+                set_input(&self.redir_input, &verge.redir_port.to_string(), window, cx);
+                set_input(&self.tproxy_input, &verge.tproxy_port.to_string(), window, cx);
+            }
+            "controller" => {
+                set_input(&self.controller_input, &verge.controller, window, cx);
+                set_input(&self.secret_input, &verge.secret, window, cx);
+                self.secret_input
+                    .update(cx, |state, cx| state.set_masked(true, window, cx));
+                self.set_mark("secret-masked", "1");
+                set_input(&self.cors_input, "", window, cx);
+            }
+            "backup" => {
+                set_input(&self.webdav_url, &verge.webdav_url, window, cx);
+                set_input(&self.webdav_user, &verge.webdav_user, window, cx);
+                set_input(&self.webdav_pass, &verge.webdav_pass, window, cx);
+                self.webdav_pass
+                    .update(cx, |state, cx| state.set_masked(true, window, cx));
+                self.set_mark("webdav-pass-masked", "1");
+            }
+            "misc" => {
+                set_input(&self.latency_input, &verge.latency_url, window, cx);
+                set_input(&self.bypass_input, &verge.bypass, window, cx);
+                set_input(&self.host_input, &verge.proxy_host, window, cx);
+            }
+            "web" => {
+                self.set_mark("web-edit", "");
+                set_input(&self.web_input, "", window, cx);
+            }
+            "tunnels" => {
+                set_input(&self.tunnel_addr, "", window, cx);
+                set_input(&self.tunnel_target, "", window, cx);
+                set_input(&self.tunnel_proxy, "", window, cx);
+            }
+            _ => {}
+        }
+        self.set_mark("panel-seeded", id);
+    }
+
     fn settings_panel_modal(
         &mut self,
         window: &mut Window,
         id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.sync_panel_inputs(id, window, cx);
         let (title, icon, color): (&str, IconName, Hsla) = match id {
             "ports" => (self.say("端口设置", "Port Config"), IconName::Plug, accent(cx)),
             "dns" => (self.say("DNS 配置", "DNS Settings"), IconName::Globe, info_color()),
@@ -2114,7 +2361,14 @@ impl VergeApp {
 
         let inner: AnyElement = match id {
             "ports" => self.ports_panel(cx),
-            "controller" => self.controller_panel(cx),
+            "controller" => {
+                if !self.marked("secret-masked") {
+                    self.secret_input
+                        .update(cx, |state, cx| state.set_masked(true, window, cx));
+                    self.set_mark("secret-masked", "1");
+                }
+                self.controller_panel(cx)
+            }
             "iface" => self.iface_panel(cx),
             "web" => self.web_panel(cx),
             "dns" => self.dns_panel(window, cx),
@@ -2156,34 +2410,60 @@ impl VergeApp {
             "layout" => self.layout_panel(cx),
             "misc" => self.misc_panel(cx),
             "hotkey" => self.hotkey_panel(cx),
-            "backup" => self.backup_panel(cx),
+            "backup" => {
+                if !self.marked("webdav-pass-masked") {
+                    self.webdav_pass
+                        .update(cx, |state, cx| state.set_masked(true, window, cx));
+                    self.set_mark("webdav-pass-masked", "1");
+                }
+                self.backup_panel(cx)
+            }
             "lite" => self.lite_panel(cx),
             _ => div().into_any_element(),
         };
 
+        let has_explicit_action = matches!(
+            id,
+            "ports"
+                | "dns"
+                | "controller"
+                | "web"
+                | "tunnels"
+                | "theme"
+                | "misc"
+                | "hotkey"
+                | "backup"
+                | "core"
+                | "geo"
+        );
+        let mut close_btn = Button::new("close-panel").small().label(if has_explicit_action {
+            self.say("关闭", "Close")
+        } else {
+            self.say("完成", "Done")
+        });
+        close_btn = if has_explicit_action {
+            close_btn.ghost()
+        } else {
+            close_btn.primary()
+        };
         let footer = Some(
-            Button::new("close-panel")
-                .primary()
-                .small()
-                .label(self.say("完成", "Done"))
+            close_btn
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_mark("settings-panel", "");
-                    this.set_mark("hotkey-rec", "0");
+                    this.close_settings_panel();
                     cx.notify();
                 }))
                 .into_any_element(),
         );
 
         let on_close = cx.listener(|this, _: &(), _, cx| {
-            this.set_mark("settings-panel", "");
-            this.set_mark("hotkey-rec", "0");
+            this.close_settings_panel();
             cx.notify();
         });
 
         modal_shell(
             "settings-sub",
             560.0,
-            520.0,
+            440.0,
             title,
             Some((icon, color)),
             move |window, cx| on_close(&(), window, cx),
@@ -2567,12 +2847,18 @@ impl VergeApp {
                                     .primary()
                                     .label(self.say("保存", "Save"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.request(
-                                            "latency-url",
-                                            Cmd::SetLatencyUrl(
-                                                this.latency_input.read(cx).value().to_string(),
-                                            ),
-                                        );
+                                        let url = this.latency_input.read(cx).value().trim().to_string();
+                                        if !url.is_empty() && !is_http_url(&url) {
+                                            this.toast(
+                                                false,
+                                                this.say(
+                                                    "请输入以 http:// 或 https:// 开头的有效网址",
+                                                    "Enter a valid http:// or https:// URL",
+                                                ),
+                                            );
+                                        } else {
+                                            this.request("latency-url", Cmd::SetLatencyUrl(url));
+                                        }
                                         cx.notify();
                                     })),
                             ),
@@ -2752,7 +3038,11 @@ impl VergeApp {
                         h_flex()
                             .gap_2()
                             .child(div().flex_1().child(Input::new(&self.webdav_user).small()))
-                            .child(div().flex_1().child(Input::new(&self.webdav_pass).small())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.webdav_pass).small().mask_toggle()),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -2765,10 +3055,22 @@ impl VergeApp {
                                     .primary()
                                     .label(self.say("保存 WebDAV", "Save WebDAV"))
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        let url = this.webdav_url.read(cx).value().trim().to_string();
+                                        if !url.is_empty() && !is_http_url(&url) {
+                                            this.toast(
+                                                false,
+                                                this.say(
+                                                    "请输入以 http:// 或 https:// 开头的有效网址",
+                                                    "Enter a valid http:// or https:// URL",
+                                                ),
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
                                         this.request(
                                             "webdav",
                                             Cmd::SaveWebdav {
-                                                url: this.webdav_url.read(cx).value().to_string(),
+                                                url,
                                                 user: this.webdav_user.read(cx).value().to_string(),
                                                 pass: this.webdav_pass.read(cx).value().to_string(),
                                             },
@@ -2881,9 +3183,10 @@ impl VergeApp {
                                             .ghost()
                                             .label(self.say("恢复", "Restore"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.request(
-                                                    format!("webdav:{restore}"),
-                                                    Cmd::RestoreWebdav(restore.clone()),
+                                                this.set_mark("settings-confirm", "webdav-restore");
+                                                this.set_mark(
+                                                    "settings-confirm-target",
+                                                    restore.clone(),
                                                 );
                                                 cx.notify();
                                             })),
@@ -2898,9 +3201,10 @@ impl VergeApp {
                                             .icon(IconName::Trash)
                                             .tooltip(self.say("删除", "Delete"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.request(
-                                                    format!("webdav-del:{delete}"),
-                                                    Cmd::DeleteWebdav(delete.clone()),
+                                                this.set_mark("settings-confirm", "webdav-delete");
+                                                this.set_mark(
+                                                    "settings-confirm-target",
+                                                    delete.clone(),
                                                 );
                                                 cx.notify();
                                             })),
@@ -2984,9 +3288,10 @@ impl VergeApp {
                                             .ghost()
                                             .label(self.say("恢复", "Restore"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.request(
-                                                    format!("backup:{restore}"),
-                                                    Cmd::RestoreBackup(restore.clone()),
+                                                this.set_mark("settings-confirm", "backup-restore");
+                                                this.set_mark(
+                                                    "settings-confirm-target",
+                                                    restore.clone(),
                                                 );
                                                 cx.notify();
                                             })),
@@ -3001,9 +3306,10 @@ impl VergeApp {
                                             .icon(IconName::Trash)
                                             .tooltip(self.say("删除", "Delete"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.request(
-                                                    format!("backup-del:{delete}"),
-                                                    Cmd::DeleteBackup(delete.clone()),
+                                                this.set_mark("settings-confirm", "backup-delete");
+                                                this.set_mark(
+                                                    "settings-confirm-target",
+                                                    delete.clone(),
                                                 );
                                                 cx.notify();
                                             })),
@@ -3058,12 +3364,7 @@ impl VergeApp {
                             cx,
                             "auto_light_weight_minutes",
                             verge.lightweight_minutes,
-                            &[
-                                ("lite-5", "5 分钟", "5 min", 5),
-                                ("lite-10", "10 分钟", "10 min", 10),
-                                ("lite-30", "30 分钟", "30 min", 30),
-                                ("lite-60", "60 分钟", "60 min", 60),
-                            ],
+                            &LITE_DELAY_CHOICES,
                         ))
                         .child(
                             div()
@@ -3095,9 +3396,38 @@ impl VergeApp {
 
     fn ports_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let verge = self.snap.verge.clone();
+        let active_conflict = self.active_port_conflict();
         v_flex()
             .w_full()
             .gap_3()
+            .when_some(active_conflict, |col, msg| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(8.))
+                        .bg(warning_color().opacity(0.13))
+                        .border_1()
+                        .border_color(warning_color().opacity(0.32))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(warning_color()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .text_color(ink(cx))
+                                .whitespace_normal()
+                                .child(msg),
+                        ),
+                )
+            })
             .child(panel_group(
                 cx,
                 format!("{} (:{})", self.say("混合代理端口", "Mixed Port"), verge.mixed_port),
@@ -3119,8 +3449,29 @@ impl VergeApp {
                                 .checked(verge.socks_enabled)
                                 .disabled(self.busy("socks"))
                                 .on_change(cx.listener(|this, on, _, cx| {
-                                    let port = read_port(&this.socks_input.read(cx).value().to_string())
-                                        .unwrap_or(this.snap.verge.socks_port);
+                                    let raw = this.socks_input.read(cx).value().to_string();
+                                    let port = match read_port(&raw) {
+                                        Some(port) => port,
+                                        None if *on => {
+                                            this.toast(
+                                                false,
+                                                this.say(
+                                                    "请输入有效端口 (1–65535)",
+                                                    "Enter a valid port (1–65535)",
+                                                ),
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
+                                        None => this.snap.verge.socks_port,
+                                    };
+                                    if *on {
+                                        if let Some(err) = this.port_conflict_message("socks", port) {
+                                            this.toast(false, err);
+                                            cx.notify();
+                                            return;
+                                        }
+                                    }
                                     this.request("socks", Cmd::SetSocks { port, enabled: *on });
                                     cx.notify();
                                 })),
@@ -3141,8 +3492,29 @@ impl VergeApp {
                                 .checked(verge.http_enabled)
                                 .disabled(self.busy("http"))
                                 .on_change(cx.listener(|this, on, _, cx| {
-                                    let port = read_port(&this.http_input.read(cx).value().to_string())
-                                        .unwrap_or(this.snap.verge.http_port);
+                                    let raw = this.http_input.read(cx).value().to_string();
+                                    let port = match read_port(&raw) {
+                                        Some(port) => port,
+                                        None if *on => {
+                                            this.toast(
+                                                false,
+                                                this.say(
+                                                    "请输入有效端口 (1–65535)",
+                                                    "Enter a valid port (1–65535)",
+                                                ),
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
+                                        None => this.snap.verge.http_port,
+                                    };
+                                    if *on {
+                                        if let Some(err) = this.port_conflict_message("http", port) {
+                                            this.toast(false, err);
+                                            cx.notify();
+                                            return;
+                                        }
+                                    }
                                     this.request("http", Cmd::SetHttp { port, enabled: *on });
                                     cx.notify();
                                 })),
@@ -3164,10 +3536,31 @@ impl VergeApp {
                                         .checked(verge.redir_enabled)
                                         .disabled(self.busy("redir"))
                                         .on_change(cx.listener(|this, on, _, cx| {
-                                            let port = read_port(
-                                                &this.redir_input.read(cx).value().to_string(),
-                                            )
-                                            .unwrap_or(this.snap.verge.redir_port);
+                                            let raw = this.redir_input.read(cx).value().to_string();
+                                            let port = match read_port(&raw) {
+                                                Some(port) => port,
+                                                None if *on => {
+                                                    this.toast(
+                                                        false,
+                                                        this.say(
+                                                            "请输入有效端口 (1–65535)",
+                                                            "Enter a valid port (1–65535)",
+                                                        ),
+                                                    );
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                None => this.snap.verge.redir_port,
+                                            };
+                                            if *on {
+                                                if let Some(err) =
+                                                    this.port_conflict_message("redir", port)
+                                                {
+                                                    this.toast(false, err);
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            }
                                             this.request(
                                                 "redir",
                                                 Cmd::SetRedir { port, enabled: *on },
@@ -3193,10 +3586,32 @@ impl VergeApp {
                                         .checked(verge.tproxy_enabled)
                                         .disabled(self.busy("tproxy"))
                                         .on_change(cx.listener(|this, on, _, cx| {
-                                            let port = read_port(
-                                                &this.tproxy_input.read(cx).value().to_string(),
-                                            )
-                                            .unwrap_or(this.snap.verge.tproxy_port);
+                                            let raw =
+                                                this.tproxy_input.read(cx).value().to_string();
+                                            let port = match read_port(&raw) {
+                                                Some(port) => port,
+                                                None if *on => {
+                                                    this.toast(
+                                                        false,
+                                                        this.say(
+                                                            "请输入有效端口 (1–65535)",
+                                                            "Enter a valid port (1–65535)",
+                                                        ),
+                                                    );
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                None => this.snap.verge.tproxy_port,
+                                            };
+                                            if *on {
+                                                if let Some(err) =
+                                                    this.port_conflict_message("tproxy", port)
+                                                {
+                                                    this.toast(false, err);
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            }
                                             this.request(
                                                 "tproxy",
                                                 Cmd::SetTproxy { port, enabled: *on },
@@ -3214,6 +3629,72 @@ impl VergeApp {
                     }),
             ))
             .into_any_element()
+    }
+
+    fn port_conflict_message(&self, kind: &str, port: u16) -> Option<String> {
+        let verge = &self.snap.verge;
+        let mut peers: Vec<(&str, &str, u16, bool)> = vec![
+            ("mixed", "Mixed", verge.mixed_port, true),
+            ("socks", "SOCKS", verge.socks_port, verge.socks_enabled),
+            ("http", "HTTP(S)", verge.http_port, verge.http_enabled),
+        ];
+        if cfg!(not(windows)) {
+            peers.push(("redir", "Redir", verge.redir_port, verge.redir_enabled));
+        }
+        if cfg!(target_os = "linux") {
+            peers.push(("tproxy", "Tproxy", verge.tproxy_port, verge.tproxy_enabled));
+        }
+        if verge.enable_external_controller {
+            if let Some(ctrl_port) = listen_port(&verge.controller) {
+                peers.push(("controller", "Controller", ctrl_port, true));
+            }
+        }
+        for (peer_kind, label, peer_port, peer_enabled) in peers {
+            if peer_kind != kind && peer_enabled && peer_port == port {
+                return Some(if self.en() {
+                    format!("Port {port} conflicts with {label} port")
+                } else {
+                    format!("端口 {port} 与 {label} 端口冲突")
+                });
+            }
+        }
+        None
+    }
+
+    fn active_port_conflict(&self) -> Option<String> {
+        let verge = &self.snap.verge;
+        let mut active: Vec<(&str, u16)> = vec![("Mixed", verge.mixed_port)];
+        if verge.socks_enabled {
+            active.push(("SOCKS", verge.socks_port));
+        }
+        if verge.http_enabled {
+            active.push(("HTTP(S)", verge.http_port));
+        }
+        if cfg!(not(windows)) && verge.redir_enabled {
+            active.push(("Redir", verge.redir_port));
+        }
+        if cfg!(target_os = "linux") && verge.tproxy_enabled {
+            active.push(("Tproxy", verge.tproxy_port));
+        }
+        if verge.enable_external_controller {
+            if let Some(ctrl_port) = listen_port(&verge.controller) {
+                active.push(("Controller", ctrl_port));
+            }
+        }
+        for i in 0..active.len() {
+            for j in (i + 1)..active.len() {
+                if active[i].1 == active[j].1 {
+                    let (a, p) = active[i];
+                    let b = active[j].0;
+                    return Some(if self.en() {
+                        format!("Port conflict: {a} and {b} both use port {p}")
+                    } else {
+                        format!("端口冲突：{a} 与 {b} 均使用了端口 {p}")
+                    });
+                }
+            }
+        }
+        None
     }
 
     fn web_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -3373,6 +3854,14 @@ impl VergeApp {
                                         false,
                                         this.say("请输入网页界面地址", "Enter a dashboard address"),
                                     );
+                                } else if !is_http_url(&url) {
+                                    this.toast(
+                                        false,
+                                        this.say(
+                                            "请输入以 http:// 或 https:// 开头的有效网址",
+                                            "Enter a valid http:// or https:// URL",
+                                        ),
+                                    );
                                 } else {
                                     let mut lines = this.web_list(cx);
                                     let edit = this.mark_text("web-edit");
@@ -3486,38 +3975,14 @@ impl VergeApp {
                                         )
                                         .unwrap_or("toggle_system_proxy")
                                         .to_string();
-                                        let key = if this.hotkey_keys.is_empty() {
-                                            String::new()
-                                        } else {
-                                            this.hotkey_keys.join("+")
-                                        };
-                                        if key.is_empty() {
+                                        let keys = this.hotkey_keys.clone();
+                                        if keys.is_empty() {
                                             this.toast(
                                                 false,
                                                 this.say("请按下快捷键", "Press a shortcut first"),
                                             );
                                         } else {
-                                            let mut lines: Vec<String> = this
-                                                .snap
-                                                .verge
-                                                .hotkeys
-                                                .iter()
-                                                .filter(|item| {
-                                                    crate::hotkey::canonical_hotkey(
-                                                        item.split(',').next().unwrap_or(""),
-                                                    )
-                                                    .unwrap_or("")
-                                                        != func
-                                                })
-                                                .cloned()
-                                                .collect();
-                                            lines.push(format!("{func},{key}"));
-                                            this.hotkey_keys.clear();
-                                            this.set_mark("hotkey-rec", "0");
-                                            this.send(Cmd::PatchVergeLines {
-                                                key: "hotkeys".into(),
-                                                lines,
-                                            });
+                                            this.bind_hotkey(&func, &keys);
                                         }
                                         cx.notify();
                                     })),
@@ -3662,7 +4127,7 @@ impl VergeApp {
                                 .primary()
                                 .icon(IconName::Plus)
                                 .label(self.say("添加隧道", "Add Tunnel"))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     let address = this.tunnel_addr.read(cx).value().trim().to_string();
                                     let target =
                                         this.tunnel_target.read(cx).value().trim().to_string();
@@ -3672,6 +4137,22 @@ impl VergeApp {
                                             this.say(
                                                 "请填写本地地址和目标地址",
                                                 "Enter both local and target addresses",
+                                            ),
+                                        );
+                                    } else if !is_valid_host_port(&address) {
+                                        this.toast(
+                                            false,
+                                            this.say(
+                                                "本地地址格式无效，请使用 主机:端口 (1–65535)",
+                                                "Invalid local address; use host:port (1–65535)",
+                                            ),
+                                        );
+                                    } else if !is_valid_host_port(&target) {
+                                        this.toast(
+                                            false,
+                                            this.say(
+                                                "目标地址格式无效，请使用 主机:端口 (1–65535)",
+                                                "Invalid target address; use host:port (1–65535)",
                                             ),
                                         );
                                     } else {
@@ -3691,6 +4172,9 @@ impl VergeApp {
                                                 .trim()
                                                 .to_string(),
                                         });
+                                        set_input(&this.tunnel_addr, "", window, cx);
+                                        set_input(&this.tunnel_target, "", window, cx);
+                                        set_input(&this.tunnel_proxy, "", window, cx);
                                         this.request("tunnels", Cmd::SaveTunnels(rows));
                                     }
                                     cx.notify();
@@ -3881,10 +4365,11 @@ impl VergeApp {
                             .label(self.say("重置为默认值", "Reset to Default"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.marks.remove("dns-ready");
+                                this.set_mark("dns-reset", "1");
                                 this.dns_inputs.clear();
                                 this.dns_flags.clear();
-                                this.snap.verge.dns_text = crate::store::default_dns_document();
-                                this.ensure_dns_form(window, cx);
+                                let default_doc = crate::store::default_dns_document();
+                                this.seed_dns_form(&default_doc, window, cx);
                                 this.toast(
                                     true,
                                     this.say(
@@ -3904,9 +4389,11 @@ impl VergeApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 match this.dns_document(cx) {
                                     Ok(body) => {
+                                        // Update local snapshot optimistically so reopening or saving
+                                        // again before Event::Snap arrives never snaps back to stale YAML.
+                                        this.marks.remove("dns-reset");
+                                        this.snap.verge.dns_text = body.clone();
                                         this.request("dns", Cmd::SaveDns(body));
-                                        this.marks.remove("dns-ready");
-                                        this.dns_inputs.clear();
                                     }
                                     Err(text) => this.toast(false, text),
                                 }
@@ -3921,7 +4408,12 @@ impl VergeApp {
         if self.marked("dns-ready") {
             return;
         }
-        let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&self.snap.verge.dns_text)
+        let raw = self.snap.verge.dns_text.clone();
+        self.seed_dns_form(&raw, window, cx);
+    }
+
+    fn seed_dns_form(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(raw)
             .unwrap_or(serde_yaml_ng::Value::Null);
         let hosts_doc = parsed
             .get("hosts")
@@ -3930,6 +4422,7 @@ impl VergeApp {
         let dns = parsed.get("dns").cloned().unwrap_or(parsed);
         self.dns_enhanced = dns_text(&dns, "enhanced-mode", "fake-ip");
         self.dns_filter_mode = dns_text(&dns, "fake-ip-filter-mode", "blacklist");
+        self.dns_flags.clear();
         for key in [
             "enable",
             "ipv6",
@@ -3948,7 +4441,6 @@ impl VergeApp {
             .unwrap_or(serde_yaml_ng::Value::Null);
         self.dns_flags
             .insert("geoip".into(), dns_bool(&filter, "geoip", true));
-        let hosts = hosts_doc;
         let values = [
             ("listen", dns_text(&dns, "listen", ":53")),
             ("fake-ip-range", dns_text(&dns, "fake-ip-range", "198.18.0.1/16")),
@@ -3969,8 +4461,9 @@ impl VergeApp {
             ("geoip-code", dns_text(&filter, "geoip-code", "CN")),
             ("ipcidr", dns_list(&filter, "ipcidr")),
             ("domain", dns_list(&filter, "domain")),
-            ("hosts", dns_hosts(&hosts)),
+            ("hosts", dns_hosts(&hosts_doc)),
         ];
+        self.dns_inputs.clear();
         for (key, value) in values {
             let input = cx.new(|cx| {
                 let mut state = InputState::new(window, cx);
@@ -4010,7 +4503,74 @@ impl VergeApp {
     }
 
     fn dns_document(&self, cx: &App) -> Result<String, String> {
-        let mut dns = serde_yaml_ng::Mapping::new();
+        let read = |key: &str| {
+            self.dns_inputs
+                .get(key)
+                .map(|input| input.read(cx).value().to_string())
+                .unwrap_or_default()
+        };
+        let listen = read("listen");
+        if !listen.trim().is_empty() && !is_valid_listen_addr(&listen) {
+            return Err(self
+                .say(
+                    "DNS 监听地址无效，请使用 :53 或 主机:端口 (1–65535)",
+                    "Invalid DNS listen address; use :53 or host:port (1–65535)",
+                )
+                .to_string());
+        }
+        let fake_ip_range = read("fake-ip-range");
+        if !fake_ip_range.trim().is_empty() && !is_valid_ipv4_cidr(&fake_ip_range) {
+            return Err(self
+                .say(
+                    "Fake IP 范围必须是有效的 IPv4 CIDR（如 198.18.0.1/16）",
+                    "Fake IP range must be a valid IPv4 CIDR (e.g. 198.18.0.1/16)",
+                )
+                .to_string());
+        }
+        let fake_ip_range6 = read("fake-ip-range6");
+        if !fake_ip_range6.trim().is_empty() && !is_valid_ipv6_cidr(&fake_ip_range6) {
+            return Err(self
+                .say(
+                    "Fake IP (IPv6) 范围必须是有效的 IPv6 CIDR（如 fdfe:dcba:9876::1/64）",
+                    "Fake IP (IPv6) range must be a valid IPv6 CIDR (e.g. fdfe:dcba:9876::1/64)",
+                )
+                .to_string());
+        }
+        let policy_raw = read("nameserver-policy");
+        let parsed_policy = parse_policy_mapping(&policy_raw, self.en())?;
+        let hosts_raw = read("hosts");
+        let parsed_hosts = parse_hosts_mapping(&hosts_raw, self.en())?;
+
+        // Merge edited keys into the existing YAML document so unmodeled Mihomo DNS keys survive.
+        let base_text = if self.marked("dns-reset") {
+            crate::store::default_dns_document()
+        } else {
+            self.snap.verge.dns_text.clone()
+        };
+        let parsed_base = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&base_text)
+            .ok()
+            .and_then(|value| value.as_mapping().cloned())
+            .unwrap_or_default();
+        let (mut root, mut dns) =
+            if let Some(existing_dns) = parsed_base.get(serde_yaml_ng::Value::String("dns".into())) {
+                let dns_map = existing_dns.as_mapping().cloned().unwrap_or_default();
+                (parsed_base, dns_map)
+            } else {
+                // Legacy flat DNS document without a top-level `dns:` wrapper.
+                let mut root = serde_yaml_ng::Mapping::new();
+                if let Some(existing_hosts) =
+                    parsed_base.get(serde_yaml_ng::Value::String("hosts".into()))
+                {
+                    root.insert(
+                        serde_yaml_ng::Value::String("hosts".into()),
+                        existing_hosts.clone(),
+                    );
+                }
+                let mut dns_map = parsed_base;
+                dns_map.remove(serde_yaml_ng::Value::String("hosts".into()));
+                (root, dns_map)
+            };
+
         let flag = |key: &str| self.dns_flags.get(key).copied().unwrap_or(false);
         dns.insert(
             serde_yaml_ng::Value::String("enable".into()),
@@ -4037,15 +4597,9 @@ impl VergeApp {
                 serde_yaml_ng::Value::Bool(flag(key)),
             );
         }
-        let read = |key: &str| {
-            self.dns_inputs
-                .get(key)
-                .map(|input| input.read(cx).value().to_string())
-                .unwrap_or_default()
-        };
-        put_text(&mut dns, "listen", &read("listen"));
-        put_text(&mut dns, "fake-ip-range", &read("fake-ip-range"));
-        put_text(&mut dns, "fake-ip-range6", &read("fake-ip-range6"));
+        put_text(&mut dns, "listen", &listen);
+        put_text(&mut dns, "fake-ip-range", &fake_ip_range);
+        put_text(&mut dns, "fake-ip-range6", &fake_ip_range6);
         for key in [
             "default-nameserver",
             "nameserver",
@@ -4056,8 +4610,20 @@ impl VergeApp {
         ] {
             put_list(&mut dns, key, &read(key));
         }
-        put_policy(&mut dns, &read("nameserver-policy"));
-        let mut filter = serde_yaml_ng::Mapping::new();
+        if parsed_policy.is_empty() {
+            dns.remove(serde_yaml_ng::Value::String("nameserver-policy".into()));
+        } else {
+            dns.insert(
+                serde_yaml_ng::Value::String("nameserver-policy".into()),
+                serde_yaml_ng::Value::Mapping(parsed_policy),
+            );
+        }
+
+        let mut filter = dns
+            .get(serde_yaml_ng::Value::String("fallback-filter".into()))
+            .and_then(serde_yaml_ng::Value::as_mapping)
+            .cloned()
+            .unwrap_or_default();
         filter.insert(
             serde_yaml_ng::Value::String("geoip".into()),
             serde_yaml_ng::Value::Bool(flag("geoip")),
@@ -4069,16 +4635,17 @@ impl VergeApp {
             serde_yaml_ng::Value::String("fallback-filter".into()),
             serde_yaml_ng::Value::Mapping(filter),
         );
-        let mut root = serde_yaml_ng::Mapping::new();
+
         root.insert(
             serde_yaml_ng::Value::String("dns".into()),
             serde_yaml_ng::Value::Mapping(dns),
         );
-        let hosts = read("hosts");
-        if !hosts.trim().is_empty() {
+        if parsed_hosts.is_empty() {
+            root.remove(serde_yaml_ng::Value::String("hosts".into()));
+        } else {
             root.insert(
                 serde_yaml_ng::Value::String("hosts".into()),
-                hosts_value(&hosts),
+                serde_yaml_ng::Value::Mapping(parsed_hosts),
             );
         }
         serde_yaml_ng::to_string(&serde_yaml_ng::Value::Mapping(root))
@@ -4126,34 +4693,28 @@ impl VergeApp {
                 if !this.marked("hotkey-rec") {
                     return;
                 }
-                this.hotkey_keys = hotkey_combo(&event.keystroke);
-                if this.hotkey_keys.iter().any(|key| !is_hotkey_modifier(key)) {
+                if event.keystroke.key.eq_ignore_ascii_case("escape")
+                    || event.keystroke.key.eq_ignore_ascii_case("esc")
+                {
+                    this.hotkey_keys.clear();
                     this.set_mark("hotkey-rec", "0");
-                    let fn_name = this.mark_text("hotkey-fn");
-                    if !fn_name.is_empty() {
-                        let combo = this.hotkey_keys.join("+");
-                        let canonical = crate::hotkey::canonical_hotkey(&fn_name)
-                            .unwrap_or(&fn_name)
-                            .to_string();
-                        let mut lines: Vec<String> = this
-                            .snap
-                            .verge
-                            .hotkeys
-                            .iter()
-                            .filter(|item| {
-                                item.split(',')
-                                    .next()
-                                    .and_then(|f| crate::hotkey::canonical_hotkey(f.trim()))
-                                    != Some(&canonical)
-                            })
-                            .cloned()
-                            .collect();
-                        lines.push(format!("{canonical},{combo}"));
-                        this.send(Cmd::PatchVergeLines {
-                            key: "hotkeys".into(),
-                            lines,
-                        });
-                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                let combo_keys = hotkey_combo(&event.keystroke);
+                this.hotkey_keys = combo_keys.clone();
+                if combo_keys.iter().any(|key| !is_hotkey_modifier(key)) {
+                    this.set_mark("hotkey-rec", "0");
+                    let marked = this.mark_text("hotkey-func");
+                    let func = crate::hotkey::canonical_hotkey(if marked.is_empty() {
+                        "toggle_system_proxy"
+                    } else {
+                        &marked
+                    })
+                    .unwrap_or("toggle_system_proxy")
+                    .to_string();
+                    this.bind_hotkey(&func, &combo_keys);
                 }
                 cx.notify();
             }))
@@ -4175,6 +4736,73 @@ impl VergeApp {
                     .into_any_element()
             })
             .into_any_element()
+    }
+
+    fn bind_hotkey(&mut self, func: &str, keys: &[String]) {
+        if !is_valid_hotkey_combo(keys) {
+            self.hotkey_keys.clear();
+            self.set_mark("hotkey-rec", "0");
+            self.toast(
+                false,
+                self.say(
+                    if cfg!(target_os = "macos") {
+                        "快捷键需包含修饰键 (Ctrl/Alt/Shift/Cmd) 或使用 F1–F24"
+                    } else {
+                        "快捷键需包含修饰键 (Ctrl/Alt/Shift/Win) 或使用 F1–F24"
+                    },
+                    if cfg!(target_os = "macos") {
+                        "Shortcut must include a modifier (Ctrl/Alt/Shift/Cmd) or be F1–F24"
+                    } else {
+                        "Shortcut must include a modifier (Ctrl/Alt/Shift/Win) or be F1–F24"
+                    },
+                ),
+            );
+            return;
+        }
+        let combo = keys.join("+");
+        let target_norm = normalize_hotkey_combo(&combo);
+        let duplicate = self.snap.verge.hotkeys.iter().find_map(|item| {
+            let (other_fn, other_key) = item.split_once(',')?;
+            let other_canon =
+                crate::hotkey::canonical_hotkey(other_fn.trim()).unwrap_or(other_fn.trim());
+            if other_canon != func && normalize_hotkey_combo(other_key) == target_norm {
+                Some(other_canon.to_string())
+            } else {
+                None
+            }
+        });
+        if let Some(conflict) = duplicate {
+            let conflict_label = self.hotkey_label(&conflict).to_string();
+            let msg = if self.en() {
+                format!("Shortcut {combo} is already bound to \"{conflict_label}\"")
+            } else {
+                format!("快捷键 {combo} 已被“{conflict_label}”占用")
+            };
+            self.hotkey_keys.clear();
+            self.set_mark("hotkey-rec", "0");
+            self.toast(false, msg);
+            return;
+        }
+        let mut lines: Vec<String> = self
+            .snap
+            .verge
+            .hotkeys
+            .iter()
+            .filter(|item| {
+                item.split(',')
+                    .next()
+                    .and_then(|f| crate::hotkey::canonical_hotkey(f.trim()))
+                    != Some(func)
+            })
+            .cloned()
+            .collect();
+        lines.push(format!("{func},{combo}"));
+        self.hotkey_keys.clear();
+        self.set_mark("hotkey-rec", "0");
+        self.send(Cmd::PatchVergeLines {
+            key: "hotkeys".into(),
+            lines,
+        });
     }
 
     fn port_row(
@@ -4210,43 +4838,51 @@ impl VergeApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let text = save_input.read(cx).value().to_string();
                         match read_port(&text) {
-                            Some(port) => match kind_owned.as_str() {
-                                "socks" => this.request(
-                                    format!("port-{kind_owned}"),
-                                    Cmd::SetSocks {
-                                        port,
-                                        enabled: this.snap.verge.socks_enabled,
-                                    },
-                                ),
-                                "http" => this.request(
-                                    format!("port-{kind_owned}"),
-                                    Cmd::SetHttp {
-                                        port,
-                                        enabled: this.snap.verge.http_enabled,
-                                    },
-                                ),
-                                "redir" => this.request(
-                                    format!("port-{kind_owned}"),
-                                    Cmd::SetRedir {
-                                        port,
-                                        enabled: this.snap.verge.redir_enabled,
-                                    },
-                                ),
-                                "tproxy" => this.request(
-                                    format!("port-{kind_owned}"),
-                                    Cmd::SetTproxy {
-                                        port,
-                                        enabled: this.snap.verge.tproxy_enabled,
-                                    },
-                                ),
-                                _ => this.request(
-                                    format!("port-{kind_owned}"),
-                                    Cmd::SetMixedPort(port),
-                                ),
-                            },
-                            None => {
-                                this.toast(false, this.say("请输入有效端口", "Enter a valid port"))
+                            Some(port) => {
+                                if let Some(err) = this.port_conflict_message(&kind_owned, port) {
+                                    this.toast(false, err);
+                                    cx.notify();
+                                    return;
+                                }
+                                match kind_owned.as_str() {
+                                    "socks" => this.request(
+                                        format!("port-{kind_owned}"),
+                                        Cmd::SetSocks {
+                                            port,
+                                            enabled: this.snap.verge.socks_enabled,
+                                        },
+                                    ),
+                                    "http" => this.request(
+                                        format!("port-{kind_owned}"),
+                                        Cmd::SetHttp {
+                                            port,
+                                            enabled: this.snap.verge.http_enabled,
+                                        },
+                                    ),
+                                    "redir" => this.request(
+                                        format!("port-{kind_owned}"),
+                                        Cmd::SetRedir {
+                                            port,
+                                            enabled: this.snap.verge.redir_enabled,
+                                        },
+                                    ),
+                                    "tproxy" => this.request(
+                                        format!("port-{kind_owned}"),
+                                        Cmd::SetTproxy {
+                                            port,
+                                            enabled: this.snap.verge.tproxy_enabled,
+                                        },
+                                    ),
+                                    _ => this.request(
+                                        format!("port-{kind_owned}"),
+                                        Cmd::SetMixedPort(port),
+                                    ),
+                                }
                             }
+                            None => this.toast(
+                                false,
+                                this.say("请输入有效端口 (1–65535)", "Enter a valid port (1–65535)"),
+                            ),
                         }
                         cx.notify();
                     })),
@@ -4300,7 +4936,11 @@ impl VergeApp {
                         h_flex()
                             .px(px(10.))
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.secret_input).small()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.secret_input).small().mask_toggle()),
+                            )
                             .child(
                                 Button::new("copy-secret")
                                     .xsmall()
@@ -4325,12 +4965,37 @@ impl VergeApp {
                                         this.controller_input.read(cx).value().trim().to_string();
                                     let secret =
                                         this.secret_input.read(cx).value().trim().to_string();
+                                    let enabled = this.controller_enabled();
+                                    if (enabled && address.is_empty())
+                                        || (!address.is_empty() && !is_valid_listen_addr(&address))
+                                    {
+                                        this.toast(
+                                            false,
+                                            this.say(
+                                                "控制器地址格式无效，请使用 主机:端口 或 :端口 (1–65535)",
+                                                "Invalid controller address; use host:port or :port (1–65535)",
+                                            ),
+                                        );
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if enabled {
+                                        if let Some(port) = listen_port(&address) {
+                                            if let Some(err) =
+                                                this.port_conflict_message("controller", port)
+                                            {
+                                                this.toast(false, err);
+                                                cx.notify();
+                                                return;
+                                            }
+                                        }
+                                    }
                                     this.request(
                                         "controller",
                                         Cmd::SetController {
                                             address,
                                             secret,
-                                            enabled: this.controller_enabled(),
+                                            enabled,
                                         },
                                     );
                                     cx.notify();
@@ -4345,16 +5010,24 @@ impl VergeApp {
                     .gap_2()
                     .child(setting_row(
                         self.say("允许专用网络访问", "Allow Private Network"),
-                        Switch::new("cors-private")
-                            .checked(
-                                self.marked("cors-private")
-                                    || (!self.marked("cors-ready") && verge.cors_private),
-                            )
-                            .on_change(cx.listener(|this, on, _, cx| {
-                                this.set_mark("cors-ready", "1");
-                                this.set_mark("cors-private", if *on { "1" } else { "0" });
-                                cx.notify();
-                            })),
+                        self.hold(
+                            "cors",
+                            Switch::new("cors-private")
+                                .checked(self.cors_private())
+                                .disabled(self.busy("cors"))
+                                .on_change(cx.listener(|this, on, _, cx| {
+                                    this.set_mark("cors-ready", "1");
+                                    this.set_mark("cors-private", if *on { "1" } else { "0" });
+                                    this.request(
+                                        "cors",
+                                        Cmd::SaveCors {
+                                            private_network: *on,
+                                            origins: this.snap.verge.cors_origins.clone(),
+                                        },
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
                         cx,
                     ))
                     .child(field_label(cx, self.say("允许的来源", "Allowed Origins")))
@@ -4566,6 +5239,29 @@ impl VergeApp {
                                     .map(|input| input.read(cx).value().trim().to_string())
                                     .unwrap_or_default()
                             };
+                            let color_checks = [
+                                ("primary_color", "主要颜色", "Primary Color"),
+                                ("secondary_color", "次要颜色", "Secondary Color"),
+                                ("primary_text", "文本主要颜色", "Primary Text"),
+                                ("secondary_text", "文本次要颜色", "Secondary Text"),
+                                ("info_color", "信息颜色", "Info Color"),
+                                ("warning_color", "警告颜色", "Warning Color"),
+                                ("error_color", "错误颜色", "Error Color"),
+                                ("success_color", "成功颜色", "Success Color"),
+                            ];
+                            for (key, zh, en) in color_checks {
+                                let val = read(key);
+                                if !val.is_empty() && !is_strict_hex_color(&val) {
+                                    let msg = if this.en() {
+                                        format!("{en} must be a valid #RRGGBB hex color")
+                                    } else {
+                                        format!("{zh} 必须为有效的 #RRGGBB 十六进制颜色")
+                                    };
+                                    this.toast(false, msg);
+                                    cx.notify();
+                                    return;
+                                }
+                            }
                             let theme = ThemeSetting {
                                 primary_color: read("primary_color"),
                                 secondary_color: read("secondary_color"),
@@ -4582,6 +5278,7 @@ impl VergeApp {
                                     .map(|input| input.read(cx).value().to_string())
                                     .unwrap_or_default(),
                             };
+                            this.snap.verge.theme = theme.clone();
                             this.request("theme", Cmd::SaveTheme(theme));
                             cx.notify();
                         })),
@@ -4973,13 +5670,94 @@ fn kbd_pill(text: String, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+fn is_strict_hex_color(text: &str) -> bool {
+    let Some(hex) = text.trim().strip_prefix('#') else {
+        return false;
+    };
+    hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn parse_hex_color(text: &str) -> Option<Hsla> {
-    let hex = text.trim().trim_start_matches('#');
-    if hex.len() != 6 {
+    if !is_strict_hex_color(text) {
         return None;
     }
+    let hex = text.trim().strip_prefix('#')?;
     let raw = u32::from_str_radix(hex, 16).ok()?;
     Some(rgb(raw).into())
+}
+
+fn is_http_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty()
+}
+
+fn is_valid_host_port(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, port)) = rest.split_once("]:") else {
+            return false;
+        };
+        return !host.is_empty() && read_port(port).is_some();
+    }
+    let Some((host, port)) = trimmed.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty() && !host.contains(':') && read_port(port).is_some()
+}
+
+fn listen_port(text: &str) -> Option<u16> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let addr = trimmed
+        .strip_prefix("udp://")
+        .or_else(|| trimmed.strip_prefix("tcp://"))
+        .unwrap_or(trimmed);
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        return (!host.is_empty()).then(|| read_port(port)).flatten();
+    }
+    let (host, port) = addr.rsplit_once(':')?;
+    if host.contains(':') {
+        return None;
+    }
+    read_port(port)
+}
+
+fn is_valid_listen_addr(text: &str) -> bool {
+    listen_port(text).is_some()
+}
+
+fn is_valid_ipv4_cidr(text: &str) -> bool {
+    let Some((ip, prefix)) = text.trim().split_once('/') else {
+        return false;
+    };
+    ip.trim().parse::<std::net::Ipv4Addr>().is_ok()
+        && prefix.trim().parse::<u8>().is_ok_and(|bits| bits <= 32)
+}
+
+fn is_valid_ipv6_cidr(text: &str) -> bool {
+    let Some((ip, prefix)) = text.trim().split_once('/') else {
+        return false;
+    };
+    ip.trim().parse::<std::net::Ipv6Addr>().is_ok()
+        && prefix.trim().parse::<u8>().is_ok_and(|bits| bits <= 128)
 }
 
 fn matches_platform(platform: Option<&'static str>) -> bool {
@@ -5047,11 +5825,11 @@ fn read_port(text: &str) -> Option<u16> {
 
 fn put_text(map: &mut serde_yaml_ng::Mapping, key: &str, value: &str) {
     let value = value.trim();
-    if !value.is_empty() {
-        map.insert(
-            serde_yaml_ng::Value::String(key.into()),
-            serde_yaml_ng::Value::String(value.into()),
-        );
+    let yaml_key = serde_yaml_ng::Value::String(key.into());
+    if value.is_empty() {
+        map.remove(&yaml_key);
+    } else {
+        map.insert(yaml_key, serde_yaml_ng::Value::String(value.into()));
     }
 }
 
@@ -5062,55 +5840,97 @@ fn put_list(map: &mut serde_yaml_ng::Mapping, key: &str, value: &str) {
         .filter(|item| !item.is_empty())
         .map(|item| serde_yaml_ng::Value::String(item.into()))
         .collect();
-    if !items.is_empty() {
-        map.insert(
-            serde_yaml_ng::Value::String(key.into()),
-            serde_yaml_ng::Value::Sequence(items),
-        );
+    let yaml_key = serde_yaml_ng::Value::String(key.into());
+    if items.is_empty() {
+        map.remove(&yaml_key);
+    } else {
+        map.insert(yaml_key, serde_yaml_ng::Value::Sequence(items));
     }
 }
 
-fn put_policy(map: &mut serde_yaml_ng::Mapping, value: &str) {
+fn parse_policy_mapping(value: &str, english: bool) -> Result<serde_yaml_ng::Mapping, String> {
     let mut policy = serde_yaml_ng::Mapping::new();
-    for item in value.split([';', '\n']) {
-        let Some((domain, servers)) = item.split_once('=') else {
+    for raw in value.split([';', '\n']) {
+        let entry = raw.trim();
+        if entry.is_empty() {
             continue;
+        }
+        let Some((domain, servers_raw)) = entry.split_once('=') else {
+            return Err(if english {
+                format!("Invalid nameserver-policy entry \"{entry}\" (expected domain=server1,server2)")
+            } else {
+                format!("域名服务器策略项“{entry}”无效（格式：域名=服务器1,服务器2）")
+            });
         };
-        let servers: Vec<serde_yaml_ng::Value> = servers
+        let domain = domain.trim();
+        let servers: Vec<serde_yaml_ng::Value> = servers_raw
             .split(',')
             .map(str::trim)
             .filter(|item| !item.is_empty())
             .map(|item| serde_yaml_ng::Value::String(item.into()))
             .collect();
-        if !domain.trim().is_empty() && !servers.is_empty() {
-            policy.insert(
-                serde_yaml_ng::Value::String(domain.trim().into()),
-                serde_yaml_ng::Value::Sequence(servers),
-            );
+        if domain.is_empty() || servers.is_empty() {
+            return Err(if english {
+                format!("Invalid nameserver-policy entry \"{entry}\" (expected domain=server1,server2)")
+            } else {
+                format!("域名服务器策略项“{entry}”无效（格式：域名=服务器1,服务器2）")
+            });
         }
-    }
-    if !policy.is_empty() {
-        map.insert(
-            serde_yaml_ng::Value::String("nameserver-policy".into()),
-            serde_yaml_ng::Value::Mapping(policy),
+        policy.insert(
+            serde_yaml_ng::Value::String(domain.into()),
+            serde_yaml_ng::Value::Sequence(servers),
         );
     }
+    Ok(policy)
 }
 
-fn hosts_value(value: &str) -> serde_yaml_ng::Value {
-    let mut map = serde_yaml_ng::Mapping::new();
-    for item in value.split([',', '\n']) {
-        let Some((host, ip)) = item.split_once('=') else {
+fn parse_hosts_mapping(value: &str, english: bool) -> Result<serde_yaml_ng::Mapping, String> {
+    let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+    for segment in value.split([';', '\n']) {
+        let segment = segment.trim();
+        if segment.is_empty() {
             continue;
-        };
-        if !host.trim().is_empty() && !ip.trim().is_empty() {
-            map.insert(
-                serde_yaml_ng::Value::String(host.trim().into()),
-                serde_yaml_ng::Value::String(ip.trim().into()),
-            );
+        }
+        let start = entries.len();
+        for piece in segment.split(',') {
+            let piece = piece.trim();
+            if piece.is_empty() {
+                continue;
+            }
+            if let Some((host, ip)) = piece.split_once('=') {
+                let host = host.trim();
+                let ip = ip.trim();
+                if host.is_empty() || ip.is_empty() {
+                    return Err(if english {
+                        format!("Invalid hosts entry \"{piece}\" (expected host=ip)")
+                    } else {
+                        format!("Hosts 项“{piece}”无效（格式：主机=IP）")
+                    });
+                }
+                entries.push((host.to_string(), vec![ip.to_string()]));
+            } else if entries.len() > start {
+                entries.last_mut().unwrap().1.push(piece.to_string());
+            } else {
+                return Err(if english {
+                    format!("Invalid hosts entry \"{piece}\" (expected host=ip)")
+                } else {
+                    format!("Hosts 项“{piece}”无效（格式：主机=IP）")
+                });
+            }
         }
     }
-    serde_yaml_ng::Value::Mapping(map)
+    let mut map = serde_yaml_ng::Mapping::new();
+    for (host, ips) in entries {
+        let yaml_val = if ips.len() == 1 {
+            serde_yaml_ng::Value::String(ips.into_iter().next().unwrap_or_default())
+        } else {
+            serde_yaml_ng::Value::Sequence(
+                ips.into_iter().map(serde_yaml_ng::Value::String).collect(),
+            )
+        };
+        map.insert(serde_yaml_ng::Value::String(host), yaml_val);
+    }
+    Ok(map)
 }
 
 fn dns_text(value: &serde_yaml_ng::Value, key: &str, default: &str) -> String {
@@ -5172,9 +5992,30 @@ fn dns_hosts(value: &serde_yaml_ng::Value) -> String {
         .as_mapping()
         .map(|map| {
             map.iter()
-                .filter_map(|(host, ip)| Some(format!("{}={}", host.as_str()?, ip.as_str()?)))
+                .filter_map(|(host, target)| {
+                    let host = host.as_str()?;
+                    let value = if let Some(seq) = target.as_sequence() {
+                        let ips: Vec<&str> = seq
+                            .iter()
+                            .filter_map(|item| item.as_str())
+                            .map(str::trim)
+                            .filter(|item| !item.is_empty())
+                            .collect();
+                        if ips.is_empty() {
+                            return None;
+                        }
+                        ips.join(",")
+                    } else {
+                        let ip = target.as_str()?.trim();
+                        if ip.is_empty() {
+                            return None;
+                        }
+                        ip.to_string()
+                    };
+                    Some(format!("{host}={value}"))
+                })
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join("; ")
         })
         .unwrap_or_default()
 }
@@ -5191,7 +6032,11 @@ fn hotkey_combo(stroke: &Keystroke) -> Vec<String> {
         keys.push("Shift".into());
     }
     if stroke.modifiers.platform {
-        keys.push("Win".into());
+        keys.push(if cfg!(target_os = "macos") {
+            "Cmd".into()
+        } else {
+            "Win".into()
+        });
     }
     let raw = stroke.key.to_ascii_lowercase();
     let name = match raw.as_str() {
@@ -5219,7 +6064,71 @@ fn hotkey_combo(stroke: &Keystroke) -> Vec<String> {
 }
 
 fn is_hotkey_modifier(key: &str) -> bool {
-    matches!(key, "Ctrl" | "Alt" | "Shift" | "Win")
+    matches!(key, "Ctrl" | "Alt" | "Shift" | "Win" | "Cmd")
+}
+
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix('F')
+        .or_else(|| key.strip_prefix('f'))
+        .and_then(|rest| rest.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
+}
+
+fn normalize_hotkey_combo(combo: &str) -> String {
+    let mut mods: Vec<&'static str> = Vec::new();
+    let mut main = String::new();
+    for raw in combo.split('+') {
+        let token = raw.trim().to_ascii_uppercase();
+        if token.is_empty() {
+            continue;
+        }
+        match token.as_str() {
+            "CTRL" | "CONTROL" => {
+                if !mods.contains(&"CTRL") {
+                    mods.push("CTRL");
+                }
+            }
+            "ALT" | "OPTION" => {
+                if !mods.contains(&"ALT") {
+                    mods.push("ALT");
+                }
+            }
+            "SHIFT" => {
+                if !mods.contains(&"SHIFT") {
+                    mods.push("SHIFT");
+                }
+            }
+            "CMD" | "COMMAND" | "META" | "SUPER" | "WIN" => {
+                if !mods.contains(&"META") {
+                    mods.push("META");
+                }
+            }
+            _ => main = token,
+        }
+    }
+    mods.sort_unstable();
+    if main.is_empty() {
+        mods.join("+")
+    } else if mods.is_empty() {
+        main
+    } else {
+        format!("{}+{main}", mods.join("+"))
+    }
+}
+
+fn is_valid_hotkey_combo(keys: &[String]) -> bool {
+    let has_mod = keys.iter().any(|k| is_hotkey_modifier(k));
+    let mut main_keys = keys.iter().filter(|k| !is_hotkey_modifier(k));
+    let Some(main) = main_keys.next() else {
+        return false;
+    };
+    if main_keys.next().is_some() {
+        return false;
+    }
+    if main.eq_ignore_ascii_case("Esc") || main.eq_ignore_ascii_case("Escape") {
+        return false;
+    }
+    has_mod || is_function_key(main)
 }
 
 fn default_web_uis() -> Vec<String> {
@@ -5246,15 +6155,18 @@ fn expand_web_ui(
                 "内核连接信息暂不可用".into()
             });
         }
-        let Some((_, port)) = controller.split_once(':') else {
+        let Some((host, port)) = controller.rsplit_once(':') else {
             return Err(if english {
                 format!("Invalid controller address \"{controller}\"")
             } else {
                 format!("内核服务地址“{controller}”无效")
             });
         };
+        let host = host.trim();
         let port = port.trim();
-        if port.is_empty() {
+        let ipv6_unbracketed =
+            host.contains(':') && !(host.starts_with('[') && host.ends_with(']'));
+        if ipv6_unbracketed || read_port(port).is_none() {
             return Err(if english {
                 format!("Invalid controller address \"{controller}\"")
             } else {

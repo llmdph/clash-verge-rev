@@ -63,6 +63,10 @@ foreach ($bin in @("verge-mihomo.exe", "verge-mihomo-alpha.exe")) {
     }
 }
 
+if (-not (Test-Path (Join-Path $stageDir "verge-mihomo.exe"))) {
+    throw "Required sidecar verge-mihomo.exe not found in staging ($stageDir). Pass -ResourceSource <dir> or populate src-tauri sidecars."
+}
+
 $resDst = Join-Path $stageDir "resources"
 New-Item -ItemType Directory -Force -Path $resDst | Out-Null
 $resFiles = @(
@@ -87,17 +91,19 @@ foreach ($rf in $resFiles) {
     }
 }
 
+$numericVer = ($version -split '[-+]')[0]
+$verParts = @($numericVer -split '\.' | ForEach-Object {
+    $n = 0
+    if ([int]::TryParse($_, [ref]$n) -and $n -ge 0 -and $n -le 65535) { $n } else { 0 }
+})
+while ($verParts.Count -lt 4) { $verParts += 0 }
+$viVersion = ($verParts[0..3] -join '.')
+
 Write-Output "VERSION=$version"
+Write-Output "VI_VERSION=$viVersion"
 Write-Output "SIDECARS=$($sidecarFound -join '; ')"
 Write-Output "RESOURCES=$($resFound -join ', ')"
 
-# Build portable zip
-$portableZip = Join-Path $bundleRoot "Clash.Verge.GPUI_${version}_x64-portable.zip"
-if (Test-Path $portableZip) { Remove-Item -Force $portableZip }
-Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $portableZip -CompressionLevel Optimal
-Write-Output "PORTABLE_ZIP=$portableZip"
-
-# Build NSIS installer
 $makensis = @(
     "C:\Program Files (x86)\NSIS\makensis.exe",
     "C:\Program Files\NSIS\makensis.exe",
@@ -109,26 +115,48 @@ if (-not $makensis) {
 }
 
 $iconSrc = Join-Path $repoRoot "src-tauri\icons\icon.ico"
+if (-not (Test-Path $iconSrc)) {
+    throw "Installer icon not found at $iconSrc"
+}
+
+$portableZip = Join-Path $bundleRoot "Clash.Verge.GPUI_${version}_x64-portable.zip"
+if (Test-Path $portableZip) { Remove-Item -Force $portableZip }
+
 $outExe = Join-Path $bundleRoot "Clash.Verge.GPUI_${version}_x64-setup.exe"
 if (Test-Path $outExe) { Remove-Item -Force $outExe }
 
-# Copy installer script + icon into a pure-ASCII temp dir if needed so NSIS avoids ANSI path quirks
-$nsisWork = Join-Path $env:TEMP "clash-verge-gpui-nsis"
-if (Test-Path $nsisWork) { Remove-Item -Recurse -Force $nsisWork }
+# Use a unique pure-ASCII temp dir so concurrent builds never collide and NSIS avoids ANSI path quirks
+$nsisWork = Join-Path $env:TEMP ("clash-verge-gpui-nsis-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $nsisWork | Out-Null
-$nsisStage = Join-Path $nsisWork "stage"
-Copy-Item -Path $stageDir -Destination $nsisStage -Recurse -Force
-Copy-Item -Path $iconSrc -Destination (Join-Path $nsisWork "app.ico") -Force
-Copy-Item -Path (Join-Path $PSScriptRoot "installer.nsi") -Destination (Join-Path $nsisWork "installer.nsi") -Force
-$nsisOut = Join-Path $nsisWork "Clash.Verge.GPUI_${version}_x64-setup.exe"
+try {
+    # Build portable zip rooted under Clash-Verge-GPUI\ with .config\PORTABLE marker (not in NSIS stage)
+    $portableRoot = Join-Path $nsisWork "portable\Clash-Verge-GPUI"
+    Copy-Item -Path $stageDir -Destination $portableRoot -Recurse -Force
+    $portableConfig = Join-Path $portableRoot ".config"
+    New-Item -ItemType Directory -Force -Path $portableConfig | Out-Null
+    New-Item -ItemType File -Force -Path (Join-Path $portableConfig "PORTABLE") | Out-Null
 
-& $makensis /NOCD "/DVERSION=$version" "/DSTAGE_DIR=$nsisStage" "/DICON_FILE=$nsisWork\app.ico" "/DOUT_FILE=$nsisOut" (Join-Path $nsisWork "installer.nsi")
-if ($LASTEXITCODE -ne 0) {
-    throw "makensis failed with exit code $LASTEXITCODE"
+    Compress-Archive -Path $portableRoot -DestinationPath $portableZip -CompressionLevel Optimal
+    Write-Output "PORTABLE_ZIP=$portableZip"
+
+    # Build NSIS installer
+    $nsisStage = Join-Path $nsisWork "stage"
+    Copy-Item -Path $stageDir -Destination $nsisStage -Recurse -Force
+    Copy-Item -Path $iconSrc -Destination (Join-Path $nsisWork "app.ico") -Force
+    Copy-Item -Path (Join-Path $PSScriptRoot "installer.nsi") -Destination (Join-Path $nsisWork "installer.nsi") -Force
+    $nsisOut = Join-Path $nsisWork "Clash.Verge.GPUI_${version}_x64-setup.exe"
+
+    & $makensis /NOCD "/DVERSION=$version" "/DVI_VERSION=$viVersion" "/DSTAGE_DIR=$nsisStage" "/DICON_FILE=$nsisWork\app.ico" "/DOUT_FILE=$nsisOut" (Join-Path $nsisWork "installer.nsi")
+    if ($LASTEXITCODE -ne 0) {
+        throw "makensis failed with exit code $LASTEXITCODE"
+    }
+
+    Move-Item -Path $nsisOut -Destination $outExe -Force
+} finally {
+    if (Test-Path $nsisWork) {
+        Remove-Item -Recurse -Force $nsisWork -ErrorAction SilentlyContinue
+    }
 }
-
-Move-Item -Path $nsisOut -Destination $outExe -Force
-Remove-Item -Recurse -Force $nsisWork
 
 $setupSizeMB = [Math]::Round((Get-Item $outExe).Length / 1MB, 2)
 $zipSizeMB = [Math]::Round((Get-Item $portableZip).Length / 1MB, 2)

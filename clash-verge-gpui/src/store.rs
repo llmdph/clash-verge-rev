@@ -11,6 +11,19 @@ use serde_yaml_ng::{Mapping, Value};
 use crate::model::*;
 
 const DEFAULT_BYPASS: &str = "localhost;127.*;192.168.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;*.local;<local>";
+const MAX_BACKUP_UNCOMPRESSED_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_BACKUP_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BACKUP_ENTRIES: usize = 500;
+const ALLOWED_BACKUP_ROOT_FILES: &[&str] = &[
+    "verge.yaml",
+    "profiles.yaml",
+    "config.yaml",
+    "clash-verge.yaml",
+    "dns_config.yaml",
+];
+
+// Serializes read-modify-write operations on config files across threads.
+static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub struct Store {
     pub home: PathBuf,
@@ -59,8 +72,9 @@ impl Store {
     }
 
     pub fn patch_home_card(&self, key: &str, on: bool) -> Result<()> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.home.join("verge.yaml");
-        let mut doc = read_yaml(&path);
+        let mut doc = read_yaml_strict(&path)?;
         let root = doc.as_mapping_mut().context("配置格式不正确")?;
         let cards = root
             .entry(Value::String("home_cards".into()))
@@ -71,12 +85,13 @@ impl Store {
     }
 
     pub fn set_tun(&self, on: bool) -> Result<()> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for name in ["config.yaml", "clash-verge.yaml"] {
             let path = self.home.join(name);
             if !path.exists() && name == "config.yaml" {
                 continue;
             }
-            let mut doc = read_yaml(&path);
+            let mut doc = read_yaml_strict(&path)?;
             let root = match doc.as_mapping_mut() {
                 Some(root) => root,
                 None => continue,
@@ -104,11 +119,12 @@ impl Store {
     }
 
     pub fn remove_key(&self, name: &str, key: &str) -> Result<()> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.home.join(name);
         if !path.exists() {
             return Ok(());
         }
-        let mut doc = read_yaml(&path);
+        let mut doc = read_yaml_strict(&path)?;
         let Some(root) = doc.as_mapping_mut() else { return Ok(()) };
         root.remove(Value::String(key.into()));
         write_yaml(&path, &doc)
@@ -195,8 +211,7 @@ impl Store {
     pub fn import_local(&self, _source: &str, body: String, url: Option<String>, info: TrafficInfo) -> Result<String> {
         let uid = new_uid();
         let file = format!("{uid}.yaml");
-        let _ = fs::create_dir_all(self.home.join("profiles"));
-        fs::write(self.home.join("profiles").join(&file), &body).context("写入订阅文件失败")?;
+        atomic_write(&self.home.join("profiles").join(&file), body.as_bytes()).context("写入订阅文件失败")?;
         let mut name = url
             .as_deref()
             .and_then(host_of)
@@ -227,8 +242,9 @@ impl Store {
     }
 
     fn push_item(&self, item: Value, uid: &str) -> Result<()> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.home.join("profiles.yaml");
-        let mut doc = read_yaml(&path);
+        let mut doc = read_yaml_strict(&path)?;
         let root = doc.as_mapping_mut().context("订阅配置格式不正确")?;
         let items = root
             .entry(Value::String("items".into()))
@@ -242,47 +258,54 @@ impl Store {
     }
 
     pub fn delete_profile(&self, uid: &str) -> Result<()> {
-        let path = self.home.join("profiles.yaml");
-        let mut doc = read_yaml(&path);
-        let file = profile_file(&doc, uid);
-        let root = doc.as_mapping_mut().context("订阅配置格式不正确")?;
-        if let Some(seq) = root.get_mut(&Value::String("items".into())).and_then(|v| v.as_sequence_mut()) {
-            seq.retain(|item| text_of(item.get("uid")) != uid);
-        }
-        if text_of(root.get(&Value::String("current".into()))) == uid {
-            let next = root
-                .get(Value::String("items".into()))
-                .and_then(|v| v.as_sequence())
-                .and_then(|seq| {
-                    seq.iter().find_map(|item| {
-                        let kind = text_of(item.get("type"));
-                        if kind == "remote" || kind == "local" {
-                            Some(text_of(item.get("uid")))
-                        } else {
-                            None
-                        }
-                    })
-                });
-            match next {
-                Some(next) if !next.is_empty() => {
-                    root.insert(Value::String("current".into()), Value::String(next));
-                }
-                _ => {
-                    root.insert(Value::String("current".into()), Value::Null);
+        let file = {
+            let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let path = self.home.join("profiles.yaml");
+            let mut doc = read_yaml_strict(&path)?;
+            let file = profile_file(&doc, uid);
+            let root = doc.as_mapping_mut().context("订阅配置格式不正确")?;
+            if let Some(seq) = root.get_mut(&Value::String("items".into())).and_then(|v| v.as_sequence_mut()) {
+                seq.retain(|item| text_of(item.get("uid")) != uid);
+            }
+            if text_of(root.get(&Value::String("current".into()))) == uid {
+                let next = root
+                    .get(Value::String("items".into()))
+                    .and_then(|v| v.as_sequence())
+                    .and_then(|seq| {
+                        seq.iter().find_map(|item| {
+                            let kind = text_of(item.get("type"));
+                            if kind == "remote" || kind == "local" {
+                                Some(text_of(item.get("uid")))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                match next {
+                    Some(next) if !next.is_empty() => {
+                        root.insert(Value::String("current".into()), Value::String(next));
+                    }
+                    _ => {
+                        root.insert(Value::String("current".into()), Value::Null);
+                    }
                 }
             }
-        }
-        write_yaml(&path, &doc)?;
+            write_yaml(&path, &doc)?;
+            file
+        };
         if let Some(file) = file {
-            let target = self.home.join("profiles").join(file);
-            let _ = fs::remove_file(target);
+            if let Ok(safe) = safe_profile_filename(&file) {
+                let target = self.home.join("profiles").join(safe);
+                let _ = fs::remove_file(target);
+            }
         }
         Ok(())
     }
 
     pub fn reorder(&self, uid: &str, up: bool) -> Result<()> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.home.join("profiles.yaml");
-        let mut doc = read_yaml(&path);
+        let mut doc = read_yaml_strict(&path)?;
         let root = doc.as_mapping_mut().context("订阅配置格式不正确")?;
         let seq = root
             .get_mut(&Value::String("items".into()))
@@ -309,14 +332,13 @@ impl Store {
             new_uid()
         };
         let file = if kind == "script" { format!("{uid}.js") } else { format!("{uid}.yaml") };
-        let _ = fs::create_dir_all(self.home.join("profiles"));
         let body = match kind {
             "script" => SCRIPT_TEMPLATE,
             "merge" if uid == "Merge" => MERGE_GLOBAL,
             "merge" => MERGE_EMPTY,
             _ => "# Clash Verge\n",
         };
-        fs::write(self.home.join("profiles").join(&file), body).context("写入订阅文件失败")?;
+        atomic_write(&self.home.join("profiles").join(&file), body.as_bytes()).context("写入订阅文件失败")?;
         let mut item = Mapping::new();
         item.insert(Value::String("uid".into()), Value::String(uid.clone()));
         item.insert(Value::String("type".into()), Value::String(kind.into()));
@@ -328,8 +350,9 @@ impl Store {
     }
 
     pub fn set_current(&self, uid: &str) -> Result<()> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.home.join("profiles.yaml");
-        let mut doc = read_yaml(&path);
+        let mut doc = read_yaml_strict(&path)?;
         let root = doc.as_mapping_mut().context("订阅配置格式不正确")?;
         root.insert(Value::String("current".into()), Value::String(uid.to_string()));
         write_yaml(&path, &doc)
@@ -340,14 +363,14 @@ impl Store {
     }
 
     pub fn read_profile_text(&self, uid: &str) -> Result<String> {
-        let card = self.profile_by_uid(uid)?;
-        let path = self.home.join("profiles").join(&card.file);
+        let path = self.profile_path(uid)?;
         fs::read_to_string(&path).with_context(|| format!("读取订阅失败: {}", path.display()))
     }
 
     pub fn profile_path(&self, uid: &str) -> Result<PathBuf> {
         let card = self.profile_by_uid(uid)?;
-        Ok(self.home.join("profiles").join(card.file))
+        let file = safe_profile_filename(&card.file)?;
+        Ok(self.home.join("profiles").join(file))
     }
 
     pub fn runtime_path(&self) -> PathBuf {
@@ -374,7 +397,9 @@ impl Store {
         let controller = verge.controller.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
         let controller = if controller.is_empty() { "127.0.0.1:9097" } else { controller };
         root.insert(Value::String("external-controller".into()), Value::String(controller.into()));
-        if !verge.secret.is_empty() {
+        if verge.secret.is_empty() {
+            root.remove(&Value::String("secret".into()));
+        } else {
             root.insert(Value::String("secret".into()), Value::String(verge.secret.clone()));
         }
         // This process is not the privileged service, so the virtual NIC stays off.
@@ -491,9 +516,10 @@ impl Store {
 
 
     pub fn clear_chain(&self) -> Result<PathBuf> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.runtime_path();
         if path.exists() {
-            let mut doc = read_yaml(&path);
+            let mut doc = read_yaml_strict(&path)?;
             if doc.as_mapping().is_some() {
                 if let Some(root) = doc.as_mapping_mut() {
                     strip_legacy_chain(root);
@@ -515,8 +541,9 @@ impl Store {
         if nodes.len() < 2 {
             anyhow::bail!("链式代理至少需要 2 个节点");
         }
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.runtime_path();
-        let mut doc = read_yaml(&path);
+        let mut doc = read_yaml_strict(&path)?;
         {
             let root = doc.as_mapping_mut().context("还没有可写入的运行配置")?;
             strip_legacy_chain(root);
@@ -546,7 +573,7 @@ impl Store {
 
     pub fn save_profile_file(&self, uid: &str, body: &str) -> Result<()> {
         let path = self.profile_path(uid)?;
-        fs::write(&path, body).with_context(|| format!("保存失败: {}", path.display()))?;
+        atomic_write(&path, body.as_bytes()).with_context(|| format!("保存失败: {}", path.display()))?;
         if matches!(uid, "Merge" | "Script") && self.load().verge.auto_backup_on_change {
             let kind = if uid == "Merge" { "merge" } else { "script" };
             let _ = self.create_auto_backup(kind);
@@ -555,8 +582,9 @@ impl Store {
     }
 
     pub fn update_profile_meta(&self, uid: &str, info: &TrafficInfo) -> Result<()> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.home.join("profiles.yaml");
-        let mut doc = read_yaml(&path);
+        let mut doc = read_yaml_strict(&path)?;
         let root = doc.as_mapping_mut().context("订阅配置格式不正确")?;
         let seq = root
             .get_mut(&Value::String("items".into()))
@@ -602,8 +630,7 @@ impl Store {
             }
         };
         let root = self.backup_root();
-        fs::create_dir_all(&root).context("创建备份目录失败")?;
-        fs::write(root.join(&name), bytes).context("写入备份失败")?;
+        atomic_write(&root.join(&name), &bytes).context("写入备份失败")?;
         self.prune_auto_backups();
         Ok(name)
     }
@@ -644,11 +671,14 @@ impl Store {
 
     pub fn restore_backup(&self, name: &str) -> Result<()> {
         let source = self.backup_root().join(backup_name(name)?);
+        let kept = self.load().verge;
         if source.is_file() {
-            let kept = self.load().verge;
-            let file = fs::File::open(&source).context("找不到备份")?;
-            let mut archive = zip::ZipArchive::new(file).context("备份不是有效的压缩包")?;
-            archive.extract(&self.home).context("恢复备份失败")?;
+            let meta = fs::metadata(&source).context("找不到备份")?;
+            if meta.len() > MAX_BACKUP_ZIP_BYTES {
+                anyhow::bail!("备份体积超过 64 MiB 限制");
+            }
+            let bytes = fs::read(&source).context("找不到备份")?;
+            extract_backup_zip(&bytes, &self.home)?;
             let _ = self.patch_verge("webdav_url", Value::String(kept.webdav_url));
             let _ = self.patch_verge("webdav_username", Value::String(kept.webdav_user));
             let _ = self.patch_verge("webdav_password", Value::String(kept.webdav_pass));
@@ -657,16 +687,40 @@ impl Store {
         if !source.is_dir() {
             anyhow::bail!("找不到备份");
         }
-        for name in ["verge.yaml", "profiles.yaml", "config.yaml", "clash-verge.yaml", "dns_config.yaml"] {
-            let file = source.join(name);
-            if file.exists() {
-                fs::copy(&file, self.home.join(name)).with_context(|| format!("恢复 {name} 失败"))?;
+        {
+            let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            for name in ALLOWED_BACKUP_ROOT_FILES {
+                let file = source.join(name);
+                if !file.is_file() {
+                    continue;
+                }
+                let mut data = fs::read(&file).with_context(|| format!("读取 {name} 失败"))?;
+                if *name == "verge.yaml" {
+                    data = sanitize_restored_verge_yaml(&data)?;
+                }
+                atomic_write(&self.home.join(name), &data).with_context(|| format!("恢复 {name} 失败"))?;
+            }
+            let profiles = source.join("profiles");
+            if profiles.is_dir() {
+                for entry in fs::read_dir(&profiles).context("读取备份订阅目录失败")? {
+                    let entry = entry?;
+                    let meta = fs::symlink_metadata(entry.path())?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = entry.file_name().into_string().ok() else { continue };
+                    if !allowed_backup_profile_name(&fname) {
+                        continue;
+                    }
+                    let data = fs::read(entry.path()).with_context(|| format!("读取订阅 {fname} 失败"))?;
+                    atomic_write(&self.home.join("profiles").join(&fname), &data)
+                        .with_context(|| format!("恢复订阅 {fname} 失败"))?;
+                }
             }
         }
-        let profiles = source.join("profiles");
-        if profiles.exists() {
-            copy_dir(&profiles, &self.home.join("profiles"))?;
-        }
+        let _ = self.patch_verge("webdav_url", Value::String(kept.webdav_url));
+        let _ = self.patch_verge("webdav_username", Value::String(kept.webdav_user));
+        let _ = self.patch_verge("webdav_password", Value::String(kept.webdav_pass));
         Ok(())
     }
 
@@ -789,7 +843,14 @@ impl Store {
 
     pub fn note_profile_headers(&self, uid: &str, home: Option<&str>, interval: Option<u64>) -> Result<()> {
         self.with_item(uid, |map| {
-            if let Some(home) = home.map(str::trim).filter(|text| !text.is_empty()) {
+            if let Some(home) = home
+                .map(str::trim)
+                .filter(|text| {
+                    let lower = text.to_ascii_lowercase();
+                    (lower.starts_with("http://") || lower.starts_with("https://"))
+                        && !text.chars().any(|ch| ch.is_control())
+                })
+            {
                 map.insert(Value::String("home".into()), Value::String(home.to_string()));
             }
             if let Some(interval) = interval.filter(|value| *value > 0) {
@@ -864,8 +925,7 @@ impl Store {
 
     fn create_fixed(&self, uid: &str, kind: &str, name: &str, ext: &str, body: &str) -> Result<()> {
         let file = format!("{uid}.{ext}");
-        let _ = fs::create_dir_all(self.home.join("profiles"));
-        fs::write(self.home.join("profiles").join(&file), body).context("写入扩展文件失败")?;
+        atomic_write(&self.home.join("profiles").join(&file), body.as_bytes()).context("写入扩展文件失败")?;
         let mut item = Mapping::new();
         item.insert(Value::String("uid".into()), Value::String(uid.into()));
         item.insert(Value::String("type".into()), Value::String(kind.into()));
@@ -888,8 +948,7 @@ impl Store {
             "groups" => (format!("{uid}.yaml"), GROUPS_TEMPLATE),
             _ => (format!("{uid}.yaml"), MERGE_EMPTY),
         };
-        let _ = fs::create_dir_all(self.home.join("profiles"));
-        fs::write(self.home.join("profiles").join(&file), body).context("写入扩展文件失败")?;
+        atomic_write(&self.home.join("profiles").join(&file), body.as_bytes()).context("写入扩展文件失败")?;
         let mut item = Mapping::new();
         item.insert(Value::String("uid".into()), Value::String(uid.clone()));
         item.insert(Value::String("type".into()), Value::String(kind.into()));
@@ -924,8 +983,9 @@ impl Store {
     where
         F: FnOnce(&mut Mapping) -> Result<()>,
     {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.home.join("profiles.yaml");
-        let mut doc = read_yaml(&path);
+        let mut doc = read_yaml_strict(&path)?;
         let root = doc.as_mapping_mut().context("订阅配置格式不正确")?;
         let seq = root
             .get_mut(&Value::String("items".into()))
@@ -955,12 +1015,13 @@ impl Store {
     }
 
     pub fn save_tun(&self, detail: &TunView) -> Result<()> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for name in ["config.yaml", "clash-verge.yaml"] {
             let path = self.home.join(name);
             if !path.exists() && name == "config.yaml" {
                 continue;
             }
-            let mut doc = if path.exists() { read_yaml(&path) } else { Value::Mapping(Mapping::new()) };
+            let mut doc = read_yaml_strict(&path)?;
             let root = doc.as_mapping_mut().context("配置格式不正确")?;
             let tun = root.entry(Value::String("tun".into())).or_insert_with(|| Value::Mapping(Mapping::new()));
             if tun.as_mapping().is_none() {
@@ -1096,9 +1157,261 @@ pub fn parse_subscription_info(header: &str) -> TrafficInfo {
 }
 
 pub fn app_home() -> PathBuf {
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(".config")))
+        && dir.join("PORTABLE").is_file()
+    {
+        return dir;
+    }
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("io.github.clash-verge-rev.clash-verge-rev")
+}
+
+pub fn safe_profile_filename(file: &str) -> Result<&str> {
+    let trimmed = file.trim();
+    if trimmed.is_empty()
+        || trimmed != file
+        || file.contains('/')
+        || file.contains('\\')
+        || file.contains("..")
+        || file.contains(':')
+        || file.contains('\0')
+    {
+        anyhow::bail!("订阅文件名不安全");
+    }
+    let mut components = Path::new(file).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(file),
+        _ => anyhow::bail!("订阅文件名不安全"),
+    }
+}
+
+fn allowed_backup_profile_name(name: &str) -> bool {
+    if safe_profile_filename(name).is_err() {
+        return false;
+    }
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("yaml")
+                || ext.eq_ignore_ascii_case("yml")
+                || ext.eq_ignore_ascii_case("js")
+                || ext.eq_ignore_ascii_case("txt")
+        })
+}
+
+fn sanitize_restored_verge_yaml(bytes: &[u8]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).context("备份中的 verge.yaml 不是有效的 UTF-8 文本")?;
+    let mut doc: Value = serde_yaml_ng::from_str(text).context("备份中的 verge.yaml 格式无效")?;
+    if let Some(root) = doc.as_mapping_mut() {
+        // Strip arbitrary startup command execution from restored backups.
+        root.remove(&Value::String("startup_script".into()));
+    }
+    serde_yaml_ng::to_string(&doc)
+        .map(String::into_bytes)
+        .context("序列化恢复配置失败")
+}
+
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn extract_backup_zip(bytes: &[u8], home: &Path) -> Result<()> {
+    use std::collections::HashSet;
+    use std::io::Read as _;
+
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("备份不是有效的压缩包")?;
+    if archive.len() > MAX_BACKUP_ENTRIES {
+        anyhow::bail!("备份文件条目数量超过限制");
+    }
+
+    fs::create_dir_all(home).context("创建配置目录失败")?;
+    let existing_verge = read_yaml(&home.join("verge.yaml"));
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_parent = home.parent().unwrap_or(home);
+    let staging = stage_parent.join(format!(".clash-verge-restore-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&staging).context("创建恢复暂存目录失败")?;
+    let _staging_guard = StagingDirGuard(staging.clone());
+
+    let mut total_bytes: u64 = 0;
+    let mut seen_targets: HashSet<PathBuf> = HashSet::new();
+    let mut staged_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).context("读取备份条目失败")?;
+        if entry.is_symlink() || entry.unix_mode().is_some_and(|mode| (mode & 0o170000) == 0o120000) {
+            anyhow::bail!("备份包含不允许的符号链接");
+        }
+        let raw_name = entry.name().context("备份条目文件名无效")?.into_owned();
+        if raw_name.contains('\\')
+            || raw_name.contains('\0')
+            || raw_name.contains(':')
+            || raw_name.starts_with('/')
+        {
+            anyhow::bail!("备份包含不安全路径");
+        }
+        let rel = entry.enclosed_name().context("备份包含越界路径")?;
+        if entry.is_dir() {
+            continue;
+        }
+
+        let parts: Vec<std::path::Component<'_>> = rel.components().collect();
+        let target_rel = match parts.as_slice() {
+            [std::path::Component::Normal(name)] => {
+                let Some(name_str) = name.to_str() else { continue };
+                if !ALLOWED_BACKUP_ROOT_FILES.contains(&name_str) {
+                    continue;
+                }
+                PathBuf::from(name_str)
+            }
+            [std::path::Component::Normal(dir), std::path::Component::Normal(name)]
+                if dir.to_str() == Some("profiles") =>
+            {
+                let Some(name_str) = name.to_str() else { continue };
+                if !allowed_backup_profile_name(name_str) {
+                    continue;
+                }
+                PathBuf::from("profiles").join(name_str)
+            }
+            _ => continue,
+        };
+
+        if !seen_targets.insert(target_rel.clone()) {
+            anyhow::bail!("备份包含重复的配置文件条目");
+        }
+
+        let remaining = MAX_BACKUP_UNCOMPRESSED_BYTES.saturating_sub(total_bytes);
+        if entry.size() > remaining {
+            anyhow::bail!("备份解压体积超过 50 MiB 限制");
+        }
+        let mut data = Vec::new();
+        (&mut entry)
+            .take(remaining.saturating_add(1))
+            .read_to_end(&mut data)
+            .context("解压备份条目失败")?;
+        total_bytes = total_bytes.saturating_add(data.len() as u64);
+        if total_bytes > MAX_BACKUP_UNCOMPRESSED_BYTES {
+            anyhow::bail!("备份解压体积超过 50 MiB 限制");
+        }
+
+        if target_rel == Path::new("verge.yaml") {
+            let mut sanitized = sanitize_restored_verge_yaml(&data)?;
+            // Preserve current WebDAV credentials before atomic swap when already configured locally.
+            if let Ok(text) = std::str::from_utf8(&sanitized)
+                && let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(text)
+                && let Some(root) = doc.as_mapping_mut()
+            {
+                for key in ["webdav_url", "webdav_username", "webdav_password"] {
+                    let current = text_of(existing_verge.get(key));
+                    if !current.is_empty() {
+                        root.insert(Value::String(key.into()), Value::String(current));
+                    }
+                }
+                if let Ok(encoded) = serde_yaml_ng::to_string(&doc) {
+                    sanitized = encoded.into_bytes();
+                }
+            }
+            data = sanitized;
+        }
+
+        let staged_path = staging.join(&target_rel);
+        if let Some(parent) = staged_path.parent() {
+            fs::create_dir_all(parent).context("创建暂存目录失败")?;
+        }
+        let mut out = fs::File::create(&staged_path).context("写入恢复暂存文件失败")?;
+        std::io::Write::write_all(&mut out, &data).context("写入恢复暂存文件失败")?;
+        out.sync_all().context("刷新恢复暂存文件失败")?;
+        drop(out);
+
+        staged_files.push((staged_path, home.join(&target_rel)));
+    }
+
+    if staged_files.is_empty() {
+        anyhow::bail!("备份中没有可恢复的配置文件");
+    }
+
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (staged, dest) in staged_files {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).context("创建目标目录失败")?;
+        }
+        replace_file(&staged, &dest).context("恢复备份文件失败")?;
+    }
+    Ok(())
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("创建目录失败: {}", parent.display()))?;
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let base = path.file_name().and_then(|name| name.to_str()).unwrap_or("file");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{base}.{}.{seq}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("创建临时文件失败: {}", tmp.display()))?;
+        std::io::Write::write_all(&mut file, bytes)
+            .with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("刷新临时文件失败: {}", tmp.display()))?;
+        drop(file);
+        replace_file(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let src: Vec<u16> = from.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst: Vec<u16> = to.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut last_err = None;
+    for attempt in 0..3 {
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let transient = matches!(err.raw_os_error(), Some(5 | 32));
+        last_err = Some(err);
+        if !transient || attempt == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let err = last_err.unwrap_or_else(|| std::io::Error::other("replace file failed"));
+    Err(anyhow::Error::new(err)).with_context(|| format!("写入失败: {}", to.display()))
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to).with_context(|| format!("写入失败: {}", to.display()))
 }
 
 fn read_yaml(path: &Path) -> Value {
@@ -1109,16 +1422,38 @@ fn read_yaml(path: &Path) -> Value {
         .unwrap_or_else(|| Value::Mapping(Mapping::new()))
 }
 
-fn write_yaml(path: &Path, value: &Value) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn read_yaml_strict(path: &Path) -> Result<Value> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Value::Mapping(Mapping::new()));
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取配置失败: {}", path.display()));
+        }
+    };
+    if text.trim().is_empty() {
+        return Ok(Value::Mapping(Mapping::new()));
     }
+    let doc: Value = serde_yaml_ng::from_str(&text)
+        .with_context(|| format!("配置文件损坏，已取消写入: {}", path.display()))?;
+    if doc.is_null() {
+        return Ok(Value::Mapping(Mapping::new()));
+    }
+    if doc.as_mapping().is_none() {
+        anyhow::bail!("配置格式不正确，已取消写入: {}", path.display());
+    }
+    Ok(doc)
+}
+
+fn write_yaml(path: &Path, value: &Value) -> Result<()> {
     let text = serde_yaml_ng::to_string(value).context("序列化配置失败")?;
-    fs::write(path, text).with_context(|| format!("写入失败: {}", path.display()))
+    atomic_write(path, text.as_bytes())
 }
 
 fn patch_key(path: &Path, key: &str, value: Value) -> Result<()> {
-    let mut doc = if path.exists() { read_yaml(path) } else { Value::Mapping(Mapping::new()) };
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut doc = read_yaml_strict(path)?;
     let root = doc.as_mapping_mut().context("配置格式不正确")?;
     root.insert(Value::String(key.into()), value);
     write_yaml(path, &doc)
@@ -1465,20 +1800,6 @@ fn profile_file(doc: &Value, uid: &str) -> Option<String> {
         })
 }
 
-fn copy_dir(source: &Path, dest: &Path) -> Result<()> {
-    fs::create_dir_all(dest)?;
-    for entry in fs::read_dir(source).with_context(|| format!("读取目录失败: {}", source.display()))? {
-        let entry = entry?;
-        let target = dest.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
-}
-
 fn guess_name(body: &str) -> Option<String> {
     for line in body.lines().take(20) {
         let line = line.trim();
@@ -1650,8 +1971,9 @@ fn tunnels_of(doc: &Value) -> Vec<TunnelRow> {
 
 impl Store {
     pub fn patch_verge_lines(&self, key: &str, lines: &[String]) -> Result<()> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.home.join("verge.yaml");
-        let mut doc = if path.exists() { read_yaml(&path) } else { Value::Mapping(Mapping::new()) };
+        let mut doc = read_yaml_strict(&path)?;
         let root = doc.as_mapping_mut().context("配置格式不正确")?;
         root.insert(Value::String(key.into()), Value::Sequence(lines.iter().cloned().map(Value::String).collect()));
         write_yaml(&path, &doc)
@@ -1662,12 +1984,13 @@ impl Store {
         if parsed.as_mapping().is_none() {
             anyhow::bail!("DNS 配置无法解析");
         }
-        fs::write(self.home.join("dns_config.yaml"), text).context("DNS 配置无法保存")
+        atomic_write(&self.home.join("dns_config.yaml"), text.as_bytes()).context("DNS 配置无法保存")
     }
 
     pub fn save_profile_dns(&self, uid: &str, enabled: bool, confirmation: Option<String>) -> Result<()> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.home.join("verge.yaml");
-        let mut doc = if path.exists() { read_yaml(&path) } else { Value::Mapping(Mapping::new()) };
+        let mut doc = read_yaml_strict(&path)?;
         let root = doc.as_mapping_mut().context("配置格式不正确")?;
         let rows = root.entry(Value::String("profile_dns_settings".into())).or_insert_with(|| Value::Mapping(Mapping::new()));
         if rows.as_mapping().is_none() {
@@ -1717,7 +2040,7 @@ impl Store {
 
     pub fn touch_last_check(&self) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_millis()).unwrap_or(0);
-        let _ = fs::write(self.home.join("last-check-update.txt"), now.to_string());
+        let _ = atomic_write(&self.home.join("last-check-update.txt"), now.to_string().as_bytes());
     }
 
     pub fn last_check_text(&self) -> String {
@@ -1774,12 +2097,13 @@ impl Store {
                 })
                 .collect(),
         );
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for name in ["config.yaml", "clash-verge.yaml"] {
             let path = self.home.join(name);
             if !path.exists() && name == "config.yaml" {
                 continue;
             }
-            let mut doc = if path.exists() { read_yaml(&path) } else { Value::Mapping(Mapping::new()) };
+            let mut doc = read_yaml_strict(&path)?;
             let root = doc.as_mapping_mut().context("配置格式不正确")?;
             root.insert(Value::String("tunnels".into()), seq.clone());
             write_yaml(&path, &doc)?;
@@ -2081,7 +2405,7 @@ hosts: {}
 }
 
 pub fn save_connection_columns(order: &str, hidden: &str) {
-    let _ = std::fs::write(app_home().join("connection-columns.txt"), format!("{order}\n{hidden}\n"));
+    let _ = atomic_write(&app_home().join("connection-columns.txt"), format!("{order}\n{hidden}\n").as_bytes());
 }
 
 pub fn load_connection_columns() -> Option<(String, String)> {
@@ -2103,12 +2427,20 @@ pub fn save_proxy_head(profile: &str, group: &str, state: &ProxyHeadState) {
     if profile.is_empty() || group.is_empty() {
         return;
     }
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = app_home().join("proxy-head.json");
-    let text = fs::read_to_string(&path).unwrap_or_default();
-    let mut all: HashMap<String, HashMap<String, ProxyHeadState>> = serde_json::from_str(&text).unwrap_or_default();
+    let mut all: HashMap<String, HashMap<String, ProxyHeadState>> = match fs::read_to_string(&path) {
+        Ok(text) if text.trim().is_empty() => HashMap::new(),
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(parsed) => parsed,
+            Err(_) => return,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(_) => return,
+    };
     all.entry(profile.to_string()).or_default().insert(group.to_string(), state.clone());
     if let Ok(body) = serde_json::to_string(&all) {
-        let _ = fs::write(path, body);
+        let _ = atomic_write(&path, body.as_bytes());
     }
 }
 
@@ -2122,11 +2454,8 @@ pub fn load_unlock_cache() -> Vec<UnlockRow> {
 
 pub fn save_unlock_cache(rows: &[UnlockRow]) {
     let path = app_home().join("unlock-cache.json");
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     if let Ok(body) = serde_json::to_string_pretty(rows) {
-        let _ = fs::write(path, body);
+        let _ = atomic_write(&path, body.as_bytes());
     }
 }
 

@@ -7,13 +7,14 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Sizable as _, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClickEvent, Context, Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Window, WindowControlArea,
-    div, px, rgb,
+    KeyDownEvent, MouseButton, ParentElement, Render, SharedString,
+    StatefulInteractiveElement as _, Window, WindowControlArea, div, px, rgb,
 };
 
 use crate::bridge::{self, open_url};
@@ -56,8 +57,9 @@ pub struct VergeApp {
     pub viewer_open: bool,
     pub viewer_cache: String,
     pub viewer_body: Option<Entity<TextareaState>>,
-    pub home_settings: bool,
     pub seeded: bool,
+    theme_fingerprint: String,
+    last_english: Option<bool>,
     pub proxy_query: String,
     pub rule_query: String,
     pub conn_query: String,
@@ -78,7 +80,6 @@ pub struct VergeApp {
     pub tun_mtu_input: Entity<InputState>,
     pub webdav_files: Vec<String>,
     auto_delay_at: Option<Instant>,
-    window_action: Option<String>,
     pub import_input: Entity<InputState>,
     pub proxy_input: Entity<InputState>,
     pub rule_input: Entity<InputState>,
@@ -142,6 +143,13 @@ pub struct VergeApp {
 
 impl VergeApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial_verge = crate::store::Store::new().load().verge;
+        let initial_page = Page::from_nav(&initial_verge.start_page).unwrap_or(Page::Home);
+        let initial_collapsed = initial_verge.collapse_navbar;
+        let initial_snap = Snapshot {
+            verge: initial_verge,
+            ..Snapshot::default()
+        };
         let (cmd_tx, event_rx) = bridge::spawn();
         let _ = cmd_tx.send(Work { job: None, cmd: Cmd::Refresh });
         let import_input = cx.new(|cx| InputState::new(window, cx).placeholder("订阅链接或本地文件"));
@@ -234,10 +242,18 @@ impl VergeApp {
         cx.subscribe_in(&import_input, window, |this, state, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let text = state.read(cx).value().to_string();
-                this.request("profile-import", Cmd::ImportProfile(text));
+                this.import_source(text);
                 cx.notify();
             }
         }).detach();
+
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.sync_theme(window, cx);
+            cx.notify();
+        })
+        .detach();
+
+        root_focus.focus(window, cx);
 
         cx.spawn(async move |this, cx| {
             loop {
@@ -266,12 +282,12 @@ impl VergeApp {
             }).unwrap_or(true)
         });
 
-        Self {
-            page: Page::Home,
+        let mut app = Self {
+            page: initial_page,
             page_epoch: 0,
-            start_page_applied: false,
-            collapsed: false,
-            snap: Snapshot::default(),
+            start_page_applied: true,
+            collapsed: initial_collapsed,
+            snap: initial_snap,
             toasts: Vec::new(),
             toast_seq: 0,
             delays: HashMap::new(),
@@ -299,8 +315,9 @@ impl VergeApp {
             viewer_open: false,
             viewer_cache: String::new(),
             viewer_body: None,
-            home_settings: false,
             seeded: false,
+            theme_fingerprint: String::new(),
+            last_english: None,
             proxy_query: String::new(),
             rule_query: String::new(),
             conn_query: String::new(),
@@ -321,7 +338,6 @@ impl VergeApp {
             tun_mtu_input,
             webdav_files: Vec::new(),
             auto_delay_at: None,
-            window_action: None,
             import_input,
             proxy_input,
             rule_input,
@@ -381,7 +397,10 @@ impl VergeApp {
             theme_inputs: HashMap::new(),
             theme_css: None,
             booted: SystemTime::now(),
-        }
+        };
+        app.sync_theme(window, cx);
+        app.sync_input_placeholders(window, cx);
+        app
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -400,22 +419,51 @@ impl VergeApp {
         if self.page != page {
             self.page = page;
             self.page_epoch = self.page_epoch.wrapping_add(1);
-            self.set_mark("home-menu", "");
+            for key in [
+                "hotkey-rec",
+                "settings-panel",
+                "dns-confirm",
+                "profile-dialog",
+                "profile-new",
+                "script-console",
+                "conn-detail",
+                "conn-rule-open",
+                "conn-rule",
+                "conn-cols",
+                "rule-providers",
+                "show-providers",
+                "proxy-providers",
+                "chain-confirm",
+                "home-menu",
+                "home-draft",
+            ] {
+                self.set_mark(key, "");
+            }
             self.nav_menu = false;
         }
     }
 
     /// Closes the top-most open modal, drawer, or popover (used by `Escape` shortcut).
-    pub fn close_top_overlay(&mut self) -> bool {
+    pub fn close_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let closed = self.close_top_overlay_state();
+        if closed {
+            self.root_focus.focus(window, cx);
+        }
+        closed
+    }
+
+    fn close_top_overlay_state(&mut self) -> bool {
+        let menu = self.mark_text("home-menu");
+        if !menu.is_empty() && menu != "0" {
+            self.set_mark("home-menu", "");
+            return true;
+        }
         if self.viewer_open {
             self.close_viewer();
             return true;
         }
-        if self.home_settings {
-            self.home_settings = false;
-            return true;
-        }
         for key in [
+            "hotkey-rec",
             "home-draft",
             "net-gear",
             "conn-rule-open",
@@ -425,14 +473,19 @@ impl VergeApp {
             "show-providers",
             "rule-providers",
             "profile-dialog",
+            "profile-new",
             "script-console",
             "dns-confirm",
             "settings-panel",
-            "home-menu",
         ] {
             let val = self.mark_text(key);
             if !val.is_empty() && val != "0" {
                 self.set_mark(key, "");
+                if key == "profile-dialog" {
+                    self.set_mark("profile-new", "");
+                } else if key == "settings-panel" {
+                    self.set_mark("hotkey-rec", "");
+                }
                 return true;
             }
         }
@@ -443,17 +496,36 @@ impl VergeApp {
         false
     }
 
+    pub(crate) fn try_enter_lightweight(&mut self) {
+        if !self.snap.verge.enable_tray_icon {
+            self.toast(
+                false,
+                self.say(
+                    "请先在设置中启用托盘图标，再进入轻量模式",
+                    "Enable the system tray icon in Settings before entering Lite Mode",
+                ),
+            );
+            return;
+        }
+        crate::tray::enter_lightweight();
+    }
+
     pub fn core_status_label(&self) -> String {
         match self.snap.core_message.as_str() {
             "正在启动" => self.say("服务启动中...", "Starting service...").to_string(),
             "没有找到可用的内核" => self.say("代理服务未就绪", "Service is not ready").to_string(),
             "内核启动失败" => self.say("服务启动失败", "Failed to start service").to_string(),
             "内核没有响应" => self.say("服务无响应", "Service is not responding").to_string(),
+            "服务没有把内核拉起来" => {
+                self.say("服务未能启动内核", "Service failed to start core").to_string()
+            }
             "还没有可用的配置" => self.say("尚未选择配置", "No profile selected").to_string(),
+            "服务模式" => self.say("服务模式", "Service Mode").to_string(),
+            "用户模式" => self.say("用户模式", "User Mode").to_string(),
             "代理服务未运行" | "服务未启动" | "内核未运行" | "" => {
                 self.say("服务未启动", "Service stopped").to_string()
             }
-            other => other.to_string(),
+            other => self.translate_notice(other),
         }
     }
 
@@ -527,15 +599,15 @@ impl VergeApp {
         match event {
             Event::Snapshot(mut snap) => {
                 let elapsed = self.conn_seen.elapsed().as_secs_f64().max(0.25);
-                let previous = self
+                let previous: HashMap<&str, (u64, u64)> = self
                     .snap
                     .connections
                     .iter()
-                    .map(|row| (row.id.clone(), row.upload, row.download))
-                    .collect::<Vec<_>>();
+                    .map(|row| (row.id.as_str(), (row.upload, row.download)))
+                    .collect();
                 self.conn_seen = Instant::now();
                 for row in &mut snap.connections {
-                    if let Some((_, up, down)) = previous.iter().find(|(id, _, _)| id == &row.id) {
+                    if let Some((up, down)) = previous.get(row.id.as_str()) {
                         row.upload_speed = ((row.upload.saturating_sub(*up)) as f64 / elapsed) as u64;
                         row.download_speed =
                             ((row.download.saturating_sub(*down)) as f64 / elapsed) as u64;
@@ -561,7 +633,9 @@ impl VergeApp {
                 while self.closed.len() > 200 {
                     self.closed.pop_back();
                 }
-                self.collapsed = snap.verge.collapse_navbar;
+                if !self.busy("collapse") {
+                    self.collapsed = snap.verge.collapse_navbar;
+                }
                 self.snap = snap;
             }
             Event::Notice { ok, text } => self.toast(ok, text),
@@ -632,7 +706,11 @@ impl VergeApp {
             }
             Event::Viewer { title, body, profile_uid } => {
                 let label = self.mark_text("viewer-label");
-                self.viewer_title = if label.is_empty() { title } else { label };
+                self.viewer_title = if label.is_empty() {
+                    self.translate_viewer_title(&title)
+                } else {
+                    label
+                };
                 self.set_mark("viewer-label", "");
                 self.viewer_uid = profile_uid;
                 self.viewer_open = true;
@@ -642,7 +720,14 @@ impl VergeApp {
             }
             Event::Seed(seed) => self.pending_seed = Some(seed),
             Event::Webdav(files) => self.webdav_files = files,
-            Event::Window(action) => self.window_action = Some(action),
+            Event::Window(action) => match action.as_str() {
+                "lite" => self.try_enter_lightweight(),
+                "toggle" => crate::tray::toggle_main(),
+                "hide" => {
+                    crate::tray::hide_main();
+                }
+                _ => crate::tray::show_main(),
+            },
             Event::Ifaces(rows) => self.ifaces = rows,
         }
     }
@@ -653,7 +738,12 @@ impl VergeApp {
             self.frozen_history = None;
         }
         self.drain();
-        self.sync_theme(cx);
+        self.sync_theme(window, cx);
+        self.sync_input_placeholders(window, cx);
+        // Restore root focus if an unmounted modal input left the window with no focus target.
+        if !self.marked("hotkey-rec") && window.focused(cx).is_none() {
+            self.root_focus.focus(window, cx);
+        }
         if let Some(seed) = self.pending_seed.clone() {
             if !self.seeded {
                 set_input(&self.port_input, &seed.port, window, cx);
@@ -673,15 +763,15 @@ impl VergeApp {
             }
             self.pending_seed = None;
         }
-        if let Some(action) = self.window_action.take() {
-            match action.as_str() {
-                "lite" => crate::tray::enter_lightweight(),
-                "toggle" => crate::tray::toggle_main(),
-                "hide" => {
-                    crate::tray::hide_main();
-                }
-                _ => crate::tray::show_main(),
-            }
+        if self.mark_text("net-gear") == "system" && !self.marked("sysproxy-seeded") {
+            let host = self.snap.verge.proxy_host.clone();
+            let bypass = self.snap.verge.bypass.clone();
+            set_input(&self.host_input, &host, window, cx);
+            set_input(&self.bypass_input, &bypass, window, cx);
+            self.set_mark("sysproxy-seeded", "1");
+        }
+        if self.mark_text("net-gear") != "system" {
+            self.set_mark("sysproxy-seeded", "0");
         }
         if self.mark_text("net-gear") == "tun" && !self.marked("tun-seeded") {
             let detail = self.snap.verge.tun_detail.clone();
@@ -710,26 +800,41 @@ impl VergeApp {
         }
     }
 
-    fn sync_theme(&self, cx: &mut App) {
-        let mode = match self.snap.verge.theme_mode.as_str() {
-            "light" => Some(ThemeMode::Light),
-            "dark" => Some(ThemeMode::Dark),
-            _ => None,
+    fn sync_theme(&mut self, window: &Window, cx: &mut App) {
+        let target_mode = match self.snap.verge.theme_mode.as_str() {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::from(window.appearance()),
         };
-        if let Some(mode) = mode {
-            if Theme::global(cx).mode != mode {
-                Theme::change(mode, None, cx);
-            }
+        let is_dark = target_mode.is_dark();
+        let theme_cfg = &self.snap.verge.theme;
+        let custom_font = parse_font_family(&theme_cfg.font_family);
+        let fingerprint = format!(
+            "{:?}|{}|{}|{}|{}",
+            target_mode,
+            theme_cfg.primary_color,
+            theme_cfg.secondary_color,
+            custom_font,
+            is_dark,
+        );
+        if fingerprint == self.theme_fingerprint && Theme::global(cx).mode == target_mode {
+            return;
         }
-        let is_dark = Theme::global(cx).mode.is_dark();
-        let primary = parse_theme_color(&self.snap.verge.theme.primary_color).unwrap_or_else(|| {
+        self.theme_fingerprint = fingerprint;
+
+        if Theme::global(cx).mode != target_mode {
+            Theme::change(target_mode, None, cx);
+        }
+
+        let custom_primary = parse_theme_color(&self.snap.verge.theme.primary_color);
+        let primary = custom_primary.unwrap_or_else(|| {
             if is_dark {
                 rgb(0x3B82F6).into()
             } else {
                 rgb(0x2563EB).into()
             }
         });
-        let primary_hover: Hsla = if parse_theme_color(&self.snap.verge.theme.primary_color).is_some() {
+        let primary_hover: Hsla = if custom_primary.is_some() {
             primary.opacity(0.88)
         } else if is_dark {
             rgb(0x60A5FA).into()
@@ -737,8 +842,93 @@ impl VergeApp {
             rgb(0x1D4ED8).into()
         };
         let primary_active = primary.opacity(0.82);
-        let primary_fg: Hsla = rgb(0xFFFFFF).into();
+        let primary_fg = contrast_foreground(primary);
+
+        let custom_secondary = parse_theme_color(&self.snap.verge.theme.secondary_color);
+        let (secondary, secondary_hover, secondary_active, secondary_fg): (Hsla, Hsla, Hsla, Hsla) =
+            if let Some(sec) = custom_secondary {
+                (sec, sec.opacity(0.88), sec.opacity(0.82), contrast_foreground(sec))
+            } else if is_dark {
+                (
+                    rgb(0x232836).into(),
+                    rgb(0x2B3143).into(),
+                    rgb(0x32394E).into(),
+                    rgb(0xF1F4FA).into(),
+                )
+            } else {
+                (
+                    rgb(0xF1F3F7).into(),
+                    rgb(0xE6EAF2).into(),
+                    rgb(0xDCE1EC).into(),
+                    rgb(0x141824).into(),
+                )
+            };
+
+        let danger: Hsla = if is_dark { rgb(0xEF4444).into() } else { rgb(0xDC2626).into() };
+        let warning: Hsla = if is_dark { rgb(0xF59E0B).into() } else { rgb(0xD97706).into() };
+        let success: Hsla = if is_dark { rgb(0x22C55E).into() } else { rgb(0x16A34A).into() };
+        let danger_fg = contrast_foreground(danger);
+        let warning_fg = contrast_foreground(warning);
+        let success_fg = contrast_foreground(success);
+
         Theme::update(cx, |theme| {
+            if is_dark {
+                theme.background = rgb(0x151821).into();
+                theme.foreground = rgb(0xF1F4FA).into();
+                theme.muted = rgb(0x232836).into();
+                theme.muted_foreground = rgb(0x94A0B8).into();
+                theme.accent = rgb(0x272D3E).into();
+                theme.accent_foreground = rgb(0xF1F4FA).into();
+                theme.border = rgb(0x2A3042).into();
+                theme.input = rgb(0x373F56).into();
+                theme.popover = rgb(0x1C202B).into();
+                theme.popover_foreground = rgb(0xF1F4FA).into();
+                theme.tab_bar = rgb(0x161922).into();
+                theme.tab_bar_segmented = rgb(0x232836).into();
+                theme.tab_active = rgb(0x31384B).into();
+                theme.tab_active_foreground = rgb(0xF1F4FA).into();
+                theme.tab_foreground = rgb(0x94A0B8).into();
+                theme.list_hover = rgb(0x272D3E).into();
+                theme.switch = rgb(0x373F56).into();
+                theme.skeleton = rgb(0x2B3245).into();
+                theme.chart_grid = Hsla::from(rgb(0x373F56)).opacity(0.45);
+                theme.scrollbar_thumb = Hsla::from(rgb(0x94A0B8)).opacity(0.28);
+                theme.scrollbar_thumb_hover = Hsla::from(rgb(0x94A0B8)).opacity(0.48);
+                theme.caret = rgb(0xF1F4FA).into();
+            } else {
+                theme.background = rgb(0xFFFFFF).into();
+                theme.foreground = rgb(0x141824).into();
+                theme.muted = rgb(0xF1F3F7).into();
+                theme.muted_foreground = rgb(0x5E6A82).into();
+                theme.accent = rgb(0xEEF2F8).into();
+                theme.accent_foreground = rgb(0x141824).into();
+                theme.border = rgb(0xE4E8F0).into();
+                theme.input = rgb(0xCFD6E4).into();
+                theme.popover = rgb(0xFFFFFF).into();
+                theme.popover_foreground = rgb(0x141824).into();
+                theme.tab_bar = rgb(0xFAFBFD).into();
+                theme.tab_bar_segmented = rgb(0xEBEEF5).into();
+                theme.tab_active = rgb(0xFFFFFF).into();
+                theme.tab_active_foreground = rgb(0x141824).into();
+                theme.tab_foreground = rgb(0x647087).into();
+                theme.list_hover = rgb(0xEEF2F8).into();
+                theme.switch = rgb(0xCBD3E1).into();
+                theme.skeleton = rgb(0xE2E7F0).into();
+                theme.chart_grid = Hsla::from(rgb(0xCBD5E1)).opacity(0.65);
+                theme.scrollbar_thumb = Hsla::from(rgb(0x647087)).opacity(0.26);
+                theme.scrollbar_thumb_hover = Hsla::from(rgb(0x647087)).opacity(0.46);
+                theme.caret = rgb(0x141824).into();
+            }
+            theme.switch_thumb = rgb(0xFFFFFF).into();
+            theme.secondary = secondary;
+            theme.secondary_hover = secondary_hover;
+            theme.secondary_active = secondary_active;
+            theme.secondary_foreground = secondary_fg;
+            theme.button_secondary = secondary;
+            theme.button_secondary_hover = secondary_hover;
+            theme.button_secondary_active = secondary_active;
+            theme.button_secondary_foreground = secondary_fg;
+
             theme.primary = primary;
             theme.primary_hover = primary_hover;
             theme.primary_active = primary_active;
@@ -747,16 +937,107 @@ impl VergeApp {
             theme.button_primary_hover = primary_hover;
             theme.button_primary_active = primary_active;
             theme.button_primary_foreground = primary_fg;
+
+            theme.danger = danger;
+            theme.danger_hover = danger.opacity(0.88);
+            theme.danger_active = danger.opacity(0.80);
+            theme.danger_foreground = danger_fg;
+            theme.button_danger = danger;
+            theme.button_danger_hover = danger.opacity(0.88);
+            theme.button_danger_active = danger.opacity(0.80);
+            theme.button_danger_foreground = danger_fg;
+
+            theme.warning = warning;
+            theme.warning_hover = warning.opacity(0.88);
+            theme.warning_active = warning.opacity(0.80);
+            theme.warning_foreground = warning_fg;
+            theme.button_warning = warning;
+            theme.button_warning_hover = warning.opacity(0.88);
+            theme.button_warning_active = warning.opacity(0.80);
+            theme.button_warning_foreground = warning_fg;
+
+            theme.success = success;
+            theme.success_hover = success.opacity(0.88);
+            theme.success_active = success.opacity(0.80);
+            theme.success_foreground = success_fg;
+            theme.button_success = success;
+            theme.button_success_hover = success.opacity(0.88);
+            theme.button_success_active = success.opacity(0.80);
+            theme.button_success_foreground = success_fg;
+
             theme.progress_bar = primary;
             theme.ring = primary;
             theme.slider_bar = primary;
             theme.sidebar_primary = primary;
             theme.sidebar_primary_foreground = primary_fg;
+
+            theme.font_family = if custom_font.is_empty() {
+                ".SystemUIFont".into()
+            } else {
+                custom_font.into()
+            };
         });
-        let font = self.snap.verge.theme.font_family.trim();
-        if !font.is_empty() {
-            let font = font.to_string();
-            Theme::update(cx, |theme| theme.font_family = font.into());
+    }
+
+    fn sync_input_placeholders(&mut self, window: &mut Window, cx: &mut App) {
+        let english = self.en();
+        if self.last_english == Some(english) {
+            return;
+        }
+        self.last_english = Some(english);
+        let t = |zh: &'static str, en: &'static str| if english { en } else { zh };
+
+        set_placeholder(&self.import_input, t("订阅链接或本地文件", "Subscription URL or local file"), window, cx);
+        set_placeholder(&self.proxy_input, t("过滤节点...", "Filter proxies..."), window, cx);
+        set_placeholder(&self.rule_input, t("搜索规则...", "Search rules..."), window, cx);
+        set_placeholder(&self.conn_input, t("搜索连接...", "Search connections..."), window, cx);
+        set_placeholder(&self.log_input, t("搜索日志...", "Search logs..."), window, cx);
+        set_placeholder(&self.settings_search_input, t("搜索设置...", "Search settings..."), window, cx);
+        set_placeholder(&self.conn_rule_input, t("域名、进程或 CIDR", "Domain, process, or CIDR"), window, cx);
+        set_placeholder(&self.name_input, t("名称", "Name"), window, cx);
+        set_placeholder(&self.url_input, t("订阅链接", "Subscription URL"), window, cx);
+        set_placeholder(&self.desc_input, t("描述", "Description"), window, cx);
+        set_placeholder(&self.ua_input, "User-Agent", window, cx);
+        set_placeholder(&self.interval_input, t("分钟，留空为不自动更新", "Minutes (blank to disable)"), window, cx);
+        set_placeholder(&self.timeout_input, t("秒，默认 20", "Seconds (default 20)"), window, cx);
+        set_placeholder(&self.port_input, t("混合端口", "Mixed port"), window, cx);
+        set_placeholder(&self.latency_input, t("延迟测试链接", "Latency test URL"), window, cx);
+        set_placeholder(&self.bypass_input, t("绕过规则", "Bypass rules"), window, cx);
+        set_placeholder(&self.webdav_url, t("WebDAV 地址", "WebDAV URL"), window, cx);
+        set_placeholder(&self.webdav_user, t("用户名", "Username"), window, cx);
+        set_placeholder(&self.webdav_pass, t("密码", "Password"), window, cx);
+        set_placeholder(&self.socks_input, t("SOCKS 端口", "SOCKS port"), window, cx);
+        set_placeholder(&self.http_input, t("HTTP 端口", "HTTP port"), window, cx);
+        set_placeholder(&self.web_input, t("网页界面地址", "Web UI URL"), window, cx);
+        set_placeholder(&self.host_input, t("代理主机", "Proxy host"), window, cx);
+        set_placeholder(&self.tunnel_addr, t("本地地址:端口", "Local host:port"), window, cx);
+        set_placeholder(&self.tunnel_target, t("目标地址:端口", "Target host:port"), window, cx);
+        set_placeholder(&self.tunnel_proxy, t("出站节点", "Outbound proxy"), window, cx);
+        set_placeholder(&self.edit_a, t("名称", "Name"), window, cx);
+        set_placeholder(&self.edit_b, t("内容", "Content"), window, cx);
+        set_placeholder(&self.edit_c, t("策略或端口", "Policy or port"), window, cx);
+        set_placeholder(&self.edit_find, t("搜索", "Search"), window, cx);
+        set_placeholder(&self.test_name, t("名称", "Name"), window, cx);
+        set_placeholder(&self.test_url, t("测试地址", "Test URL"), window, cx);
+        set_placeholder(&self.test_icon, t("图标", "Icon"), window, cx);
+        set_placeholder(&self.redir_input, t("Redir 透明代理端口", "Redir port"), window, cx);
+        set_placeholder(&self.tproxy_input, t("Tproxy 透明代理端口", "Tproxy port"), window, cx);
+        set_placeholder(&self.secret_input, t("访问密钥", "Access secret"), window, cx);
+        set_placeholder(&self.cors_input, t("允许的来源", "Allowed origin"), window, cx);
+
+        let filter_ph = t(
+            "过滤节点（支持 delay<200 / type=ss）",
+            "Filter nodes (supports delay<200 / type=ss)",
+        );
+        for input in self.filter_inputs.values() {
+            set_placeholder(input, filter_ph, window, cx);
+        }
+        let latency_ph = t(
+            "自定义测速链接（留空使用全局默认）",
+            "Custom test URL (blank for global default)",
+        );
+        for input in self.latency_inputs.values() {
+            set_placeholder(input, latency_ph, window, cx);
         }
     }
 
@@ -857,22 +1138,6 @@ impl VergeApp {
         self.marks.insert(key.to_string(), next.into());
     }
 
-    fn card_label(&self, zh: &str) -> String {
-        let en = match zh {
-            "订阅卡" => "Profile",
-            "当前代理卡" => "Current proxy",
-            "网络设置卡" => "Network",
-            "代理模式卡" => "Mode",
-            "流量统计卡" => "Traffic",
-            "网站测试卡" => "Tests",
-            "IP 信息卡" => "IP info",
-            "服务运行信息卡" | "Clash 信息卡" => "Clash info",
-            "系统信息卡" => "System info",
-            _ => zh,
-        };
-        self.say(zh, en).to_string()
-    }
-
     fn move_nav(&mut self, page: Page, up: bool) {
         let mut pages = self.nav_pages();
         let Some(index) = pages.iter().position(|item| *item == page) else { return };
@@ -971,7 +1236,7 @@ impl VergeApp {
         }
         let key = event.keystroke.key.to_ascii_lowercase();
         if key == "escape" {
-            if self.close_top_overlay() {
+            if self.close_top_overlay(window, cx) {
                 cx.notify();
             }
             return;
@@ -1016,25 +1281,50 @@ fn parse_theme_color(text: &str) -> Option<Hsla> {
     Some(rgb(raw).into())
 }
 
+fn parse_font_family(raw: &str) -> String {
+    raw.split(',')
+        .map(|part| part.trim().trim_matches(|ch| ch == '"' || ch == '\''))
+        .find(|part| !part.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn contrast_foreground(color: Hsla) -> Hsla {
+    if widgets::relative_luminance(color) > 0.42 {
+        rgb(0x111827).into()
+    } else {
+        rgb(0xFFFFFF).into()
+    }
+}
+
 pub(crate) fn set_input(input: &Entity<InputState>, value: &str, window: &mut Window, cx: &mut App) {
     input.update(cx, |state, cx| state.set_value(value.to_string(), window, cx));
+}
+
+fn set_placeholder(input: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
+    input.update(cx, |state, cx| state.set_placeholder(text.to_string(), window, cx));
 }
 
 impl Render for VergeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare(window, cx);
         let english = self.en();
-        let font = {
-            let custom = self.snap.verge.theme.font_family.trim();
-            if custom.is_empty() {
-                "Segoe UI".to_string()
-            } else {
-                custom.to_string()
-            }
-        };
+        let font = cx.theme().font_family.clone();
         v_flex()
             .id("verge-root")
             .track_focus(&self.root_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !this.marked("hotkey-rec") && !this.root_focus.contains_focused(window, cx) {
+                        this.root_focus.focus(window, cx);
+                    }
+                    if this.nav_menu {
+                        this.nav_menu = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_global_key(event, window, cx);
             }))
@@ -1066,15 +1356,12 @@ impl Render for VergeApp {
                             .child(self.body(window, cx)),
                     ),
             )
+            .when(self.nav_menu, |this| this.child(self.nav_menu_popup(cx)))
+            .children(self.viewer_layer(window, cx))
+            .children(self.net_settings_layer(cx))
+            // Keep window controls above root modals so Min/Max/Close stay clickable.
             .children(self.window_controls(window, cx))
             .children(self.toast_stack(cx))
-            .children(self.viewer_layer(window, cx))
-            .children(if self.home_settings {
-                Some(self.home_settings_layer(cx))
-            } else {
-                None
-            })
-            .children(self.net_settings_layer(cx))
     }
 }
 
@@ -1092,6 +1379,7 @@ impl VergeApp {
             .bg(side_bg(cx))
             .border_r_1()
             .border_color(line(cx))
+            .when(cfg!(target_os = "macos"), |s| s.pt(px(28.)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
@@ -1117,7 +1405,7 @@ impl VergeApp {
                             div()
                                 .text_xs()
                                 .font_semibold()
-                                .text_color(widgets::warning_color())
+                                .text_color(widgets::warning_text(cx))
                                 .child(self.say("排序模式", "Reorder")),
                         )
                         .child(
@@ -1143,9 +1431,14 @@ impl VergeApp {
                     .into_iter()
                     .map(|page| self.nav_button(page, english, compact, cx))
                     .collect();
-                v_flex().flex_1().gap(px(3.)).px(px(10.)).pt(px(6.)).children(items)
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.))
+                    .overflow_y_scrollbar()
+                    .id("sidebar-nav-scroll")
+                    .child(v_flex().w_full().gap(px(3.)).px(px(10.)).py(px(6.)).children(items))
             })
-            .when(self.nav_menu, |this| this.child(self.nav_menu_popup(cx)))
             .child(self.sidebar_footer(compact, cx))
     }
 
@@ -1157,10 +1450,12 @@ impl VergeApp {
             gpui_kit::linear_color_stop(rgb(0x6366F1), 1.),
         );
         h_flex()
+            .relative()
             .h(px(widgets::HEADER_HEIGHT))
-            .px(px(if compact { 12. } else { 14. }))
+            .px(px(if compact { 0. } else { 14. }))
             .items_center()
-            .justify_between()
+            .when(compact, |r| r.justify_center())
+            .when(!compact, |r| r.justify_between())
             .gap_2()
             .flex_none()
             .border_b_1()
@@ -1170,6 +1465,7 @@ impl VergeApp {
                     .flex_1()
                     .h_full()
                     .items_center()
+                    .when(compact, |r| r.justify_center())
                     .gap_2()
                     .min_w(px(0.))
                     .window_control_area(WindowControlArea::Drag)
@@ -1191,26 +1487,7 @@ impl VergeApp {
                                     .w(px(22.))
                                     .h(px(22.))
                                     .text_color(rgb(0xFFFFFF)),
-                            )
-                            .when(!update.is_empty(), |this| {
-                                let update = update.clone();
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(-2.))
-                                        .right(px(-2.))
-                                        .w(px(9.))
-                                        .h(px(9.))
-                                        .rounded(px(999.))
-                                        .bg(danger_color())
-                                        .border_1()
-                                        .border_color(side_bg(cx))
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                                            open_url(&update)
-                                        }),
-                                )
-                            }),
+                            ),
                     )
                     .when(!compact, |this| {
                         this.child(
@@ -1235,6 +1512,25 @@ impl VergeApp {
                     })
                     .when(self.working() && !compact, |this| this.child(widgets::spin())),
             )
+            .when(!update.is_empty(), |this| {
+                let update_url = update.clone();
+                let btn = Button::new("logo-update-dot")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .tooltip(self.say(
+                        "发现新版本，点击前往下载",
+                        "New version available — click to download",
+                    ))
+                    .child(motion::pulsing_dot("logo-update-indicator", danger_color(), true))
+                    .on_click(move |_, _, _| open_url(&update_url));
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .when(compact, |d| d.absolute().top(px(4.)).right(px(4.)))
+                        .child(btn),
+                )
+            })
             .when(!compact, |this| {
                 this.child(
                     Button::new("sidebar-collapse-btn")
@@ -1245,7 +1541,7 @@ impl VergeApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.collapsed = true;
                             this.nav_menu = false;
-                            this.send(Cmd::SetCollapse(true));
+                            this.request("collapse", Cmd::SetCollapse(true));
                             cx.notify();
                         })),
                 )
@@ -1284,6 +1580,7 @@ impl VergeApp {
             gpui_kit::transparent_black()
         };
 
+        let nav_label = SharedString::from(page.label(english));
         h_flex()
             .id(SharedString::from(format!("nav-item-{}", page.id())))
             .relative()
@@ -1292,7 +1589,11 @@ impl VergeApp {
             .px(px(if compact { 0. } else { 10. }))
             .rounded(px(10.))
             .items_center()
-            .when(compact, |this| this.justify_center())
+            .when(compact, |this| {
+                let tip = nav_label.clone();
+                this.justify_center()
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
             .gap(px(10.))
             .bg(bg)
             .hover(|this| {
@@ -1396,14 +1697,22 @@ impl VergeApp {
 
     fn nav_menu_popup(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let menu = v_flex()
-            .mx(px(10.))
-            .mb(px(6.))
+            .id("nav-ctx-menu-box")
+            .w(px(180.))
             .p(px(4.))
             .rounded(px(10.))
             .bg(card_bg(cx))
             .border_1()
             .border_color(line_strong(cx))
-            .shadow_md()
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.nav_menu {
+                    this.nav_menu = false;
+                    cx.notify();
+                }
+            }))
             .child(self.menu_item(
                 cx,
                 if self.collapsed {
@@ -1415,7 +1724,7 @@ impl VergeApp {
                     let next = !this.collapsed;
                     this.collapsed = next;
                     this.nav_menu = false;
-                    this.send(Cmd::SetCollapse(next));
+                    this.request("collapse", Cmd::SetCollapse(next));
                     cx.notify();
                 }),
             ))
@@ -1445,7 +1754,11 @@ impl VergeApp {
                     cx.notify();
                 }),
             ));
-        motion::popover_enter(menu, "nav-ctx-menu")
+        div()
+            .absolute()
+            .left(px(12.))
+            .top(px(58.))
+            .child(motion::popover_enter(menu, "nav-ctx-menu"))
     }
 
     fn menu_item(
@@ -1500,7 +1813,7 @@ impl VergeApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.collapsed = false;
                             this.nav_menu = false;
-                            this.send(Cmd::SetCollapse(false));
+                            this.request("collapse", Cmd::SetCollapse(false));
                             cx.notify();
                         })),
                 )
@@ -1594,9 +1907,9 @@ impl VergeApp {
                             .font_medium()
                             .text_ellipsis()
                             .text_color(if is_running {
-                                success_color()
+                                widgets::success_text(cx)
                             } else {
-                                widgets::warning_color()
+                                widgets::warning_text(cx)
                             })
                             .child(if is_running {
                                 self.say("核心运行中", "Core Running").to_string()
@@ -1676,6 +1989,33 @@ impl VergeApp {
         motion::page_enter(div().size_full().min_w(px(0.)).min_h(px(0.)).child(content), anim_id)
     }
 
+    fn translate_viewer_title(&self, title: &str) -> String {
+        if !self.en() {
+            return title.to_string();
+        }
+        if title == "运行时配置" {
+            return "Runtime Config".to_string();
+        }
+        if let Some(uid) = title.strip_prefix("订阅 ") {
+            return format!("Profile {uid}");
+        }
+        title.to_string()
+    }
+
+    fn translate_notice(&self, text: &str) -> String {
+        if !self.en() {
+            return match text {
+                "内核未运行" => "代理服务未运行".to_string(),
+                "没有找到可用的内核" => "代理服务未就绪".to_string(),
+                _ => text.to_string(),
+            };
+        }
+        text.split('\n')
+            .map(translate_notice_line_en)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn toast_stack(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.toasts.is_empty() {
             return None;
@@ -1690,13 +2030,7 @@ impl VergeApp {
                 let id = item.id;
                 let color = if item.ok { success_color() } else { danger_color() };
                 let icon = if item.ok { IconName::CircleCheck } else { IconName::CircleAlert };
-                let display_text = if item.text == "内核未运行" {
-                    self.say("代理服务未运行", "Proxy service is not running").to_string()
-                } else if item.text == "没有找到可用的内核" {
-                    self.say("代理服务未就绪", "Service is not ready").to_string()
-                } else {
-                    item.text.clone()
-                };
+                let display_text = self.translate_notice(&item.text);
                 let pill = h_flex()
                     .max_w(px(360.))
                     .px(px(12.))
@@ -1740,9 +2074,10 @@ impl VergeApp {
             })
             .collect();
 
+        let left_offset = if self.collapsed { px(84.) } else { px(232.) };
         let mut stack = v_flex().absolute().gap_2();
         stack = if bottom { stack.bottom(px(18.)) } else { stack.top(px(62.)) };
-        stack = if left { stack.left(px(84.)) } else { stack.right(px(20.)) };
+        stack = if left { stack.left(left_offset) } else { stack.right(px(20.)) };
         Some(stack.children(items))
     }
 
@@ -1750,12 +2085,15 @@ impl VergeApp {
         if cfg!(target_os = "macos") {
             return None;
         }
+        let is_windows = cfg!(target_os = "windows");
+        if !is_windows && !matches!(window.window_decorations(), gpui_kit::Decorations::Client { .. }) {
+            return None;
+        }
         let maximized = window.is_maximized();
         let hover_fill = hover_bg(cx);
         let close_hover = danger_color();
         let fg = muted(cx);
         let fg_hover = ink(cx);
-        let is_windows = cfg!(target_os = "windows");
 
         let min_btn = div()
             .id("win-ctrl-min")
@@ -1807,8 +2145,12 @@ impl VergeApp {
             .hover(move |s| s.bg(close_hover).text_color(rgb(0xFFFFFF)))
             .when(is_windows, |d| d.window_control_area(WindowControlArea::Close))
             .when(!is_windows, |d| {
-                d.cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.remove_window())
+                d.cursor_pointer().on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                    if this.snap.verge.enable_tray_icon && crate::tray::hide_main() {
+                        return;
+                    }
+                    this.send(Cmd::Quit);
+                }))
             })
             .child(Icon::new(IconName::WindowClose).xsmall());
 
@@ -1833,6 +2175,8 @@ impl VergeApp {
         self.set_mark("profile-editor", "");
         self.set_mark("viewer-hint", "");
         self.set_mark("viewer-label", "");
+        self.set_mark("editor-edit", "");
+        self.set_mark("editor-edit-bucket", "");
         self.marks.remove("editor-ready");
         self.marks.remove("editor-source");
     }
@@ -1958,53 +2302,154 @@ impl VergeApp {
             cx,
         ))
     }
+}
 
-    fn home_settings_layer(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let cards = self.snap.verge.home_cards.clone();
-        let body = v_flex().gap_1().children(cards.pairs().into_iter().map(|(key, label, on)| {
-            let key = key.to_string();
-            let label = self.card_label(label);
-            widgets::setting_row(
-                label,
-                Switch::new(SharedString::from(format!("card-{key}")))
-                    .checked(on)
-                    .on_change(cx.listener(move |this, checked, _, cx| {
-                        this.send(Cmd::SetHomeCard {
-                            key: key.clone(),
-                            on: *checked,
-                        });
-                        cx.notify();
-                    })),
-                cx,
-            )
-        }));
-        let footer = Some(
-            Button::new("close-home-settings")
-                .primary()
-                .small()
-                .label(self.say("完成", "Done"))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.home_settings = false;
-                    cx.notify();
-                }))
-                .into_any_element(),
-        );
-        let on_close = cx.listener(|this, _: &(), _, cx| {
-            this.home_settings = false;
-            cx.notify();
-        });
-        widgets::modal_shell(
-            "home-settings",
-            380.0,
-            460.0,
-            self.say("首页卡片设置", "Home Cards"),
-            Some((IconName::LayoutGrid, accent(cx))),
-            move |window, cx| on_close(&(), window, cx),
-            body,
-            footer,
-            cx,
-        )
+fn translate_notice_line_en(line: &str) -> String {
+    let trimmed = line.trim();
+    if let Some(name) = trimmed.strip_prefix("已自动更新 ") {
+        return format!("Auto-updated {name}");
     }
+    if let Some(name) = trimmed.strip_suffix(" 更新成功") {
+        return format!("{name} updated successfully");
+    }
+    if let Some(code) = trimmed.strip_prefix("内核返回 ") {
+        return format!("Core returned {code}");
+    }
+    if let Some(status) = trimmed.strip_prefix("下载内核失败 ") {
+        return format!("Failed to download core ({status})");
+    }
+    match trimmed {
+        "内核未运行" | "代理服务未运行" => "Proxy service is not running",
+        "没有找到可用的内核" => "Service is not ready",
+        "服务没有把内核拉起来" => "Service failed to start core",
+        "当前系统没有命名管道" => "Named pipes are not supported on this platform",
+        "读取内核配置失败" => "Failed to read core config",
+        "内核响应无法解析" => "Failed to parse core response",
+        "内核没有接受这次修改" => "Core rejected this change",
+        "重载配置失败" => "Failed to reload configuration",
+        "创建代理失败" => "Failed to create proxy",
+        "创建代理客户端失败" => "Failed to create proxy client",
+        "创建下载客户端失败" => "Failed to create download client",
+        "流媒体测试完成" => "Streaming unlock test completed",
+        "虚拟网卡没有打开，当前内核没有权限创建网卡" => "Failed to enable TUN: core lacks privileges",
+        "虚拟网卡没有关闭" => "Failed to disable TUN",
+        "虚拟网卡模式已开启" => "TUN mode enabled",
+        "虚拟网卡模式已关闭" => "TUN mode disabled",
+        "虚拟网卡设置已保存" => "TUN settings saved",
+        "代理模式已切换" => "Proxy mode switched",
+        "切换节点失败" => "Failed to switch proxy node",
+        "节点已切换" => "Proxy node switched",
+        "取消固定失败" => "Failed to unpin proxy node",
+        "已取消固定" => "Proxy node unpinned",
+        "延迟测试完成" => "Latency test completed",
+        "延迟测试链接无效" => "Invalid latency test URL",
+        "延迟测试链接已保存" => "Latency test URL saved",
+        "关闭连接失败" => "Failed to close connection",
+        "连接已关闭" => "Connection closed",
+        "系统代理已开启" => "System proxy enabled",
+        "系统代理已关闭" => "System proxy disabled",
+        "混合端口已更新" => "Mixed port updated",
+        "SOCKS 端口已保存" => "SOCKS port saved",
+        "HTTP 端口已保存" => "HTTP port saved",
+        "Redir 端口已保存" => "Redir port saved",
+        "Tproxy 端口已保存" => "Tproxy port saved",
+        "已设置开机自启" => "Launch at login enabled",
+        "已关闭开机自启" => "Launch at login disabled",
+        "无效的代理绕过格式" => "Invalid proxy bypass format",
+        "绕过规则已保存" => "Bypass rules saved",
+        "WebDAV 配置已保存" => "WebDAV settings saved",
+        "已上传到 WebDAV" => "Uploaded backup to WebDAV",
+        "WebDAV 备份已删除" => "WebDAV backup deleted",
+        "WebDAV 备份已恢复" => "WebDAV backup restored",
+        "订阅已删除" => "Profile deleted",
+        "订阅已创建" => "Profile created",
+        "订阅已导入" => "Profile imported",
+        "订阅已更新" => "Profile updated",
+        "订阅已全部更新" => "All profiles updated",
+        "订阅已切换" => "Profile switched",
+        "订阅已切换，但内核没有响应" => "Profile switched, but core did not respond",
+        "原版还在运行，订阅没有切到内核上" => "Original client is running; profile was not applied",
+        "订阅已重新加载" => "Profile reloaded",
+        "订阅已重新生成，但内核没有响应" => "Profile regenerated, but core did not respond",
+        "订阅文件已保存" => "Profile file saved",
+        "订阅信息已保存" => "Profile info saved",
+        "没有正在使用的订阅" => "No active profile",
+        "请输入订阅链接" => "Enter a subscription URL",
+        "找不到订阅文件" => "Profile file not found",
+        "读取订阅文件失败" => "Failed to read profile file",
+        "导入订阅失败" => "Failed to import profile",
+        "读取订阅失败" => "Failed to read subscription response",
+        "订阅内容不是有效的配置" => "Subscription content is not a valid configuration",
+        "订阅里没有节点或节点集合" => "Profile contains no proxies or providers",
+        "这个订阅没有更新地址" => "This profile has no update URL",
+        "已跳过禁止自动更新的订阅" => "Skipped profile with auto-update disabled",
+        "配置已重载" => "Configuration reloaded",
+        "设置已保存" => "Settings saved",
+        "内核已切换" => "Core switched",
+        "内核已重启" => "Core restarted",
+        "已经是最新内核版本" => "Core is already up to date",
+        "内核版本已更新" => "Core updated",
+        "DNS 配置已保存" => "DNS configuration saved",
+        "DNS 覆写已开启" => "DNS override enabled",
+        "DNS 覆写已关闭" => "DNS override disabled",
+        "检测到当前订阅包含自定义 DNS 配置，已自动关闭 DNS 覆写。" => {
+            "Custom DNS detected in profile; DNS override was disabled."
+        }
+        "流量隧道已保存" => "Traffic tunnels saved",
+        "更新地理数据失败" => "Failed to update geo data",
+        "地理数据已更新" => "Geo data updated",
+        "规则已更新并生效" => "Rule updated and applied",
+        "规则已添加并生效" => "Rule added and applied",
+        "本地备份已创建" => "Local backup created",
+        "备份已恢复" => "Backup restored",
+        "备份已删除" => "Backup deleted",
+        "备份已导入" => "Backup imported",
+        "备份已导出" => "Backup exported",
+        "已请求安装服务，请在系统提示中确认" => "Service install requested; confirm the system prompt",
+        "已请求卸载服务，请在系统提示中确认" => "Service uninstall requested; confirm the system prompt",
+        "已请求修复服务，请在系统提示中确认" => "Service repair requested; confirm the system prompt",
+        "已请求重新安装服务，请在系统提示中确认" => "Service reinstall requested; confirm the system prompt",
+        "服务安装失败" => "Service installation failed",
+        "本次改为 Sidecar 运行" => "Switched to Sidecar mode for this session",
+        "链式代理已断开" => "Proxy chain disconnected",
+        "链式代理已断开，但内核没有响应" => "Proxy chain disconnected, but core did not respond",
+        "链式代理已写入并重载" => "Proxy chain applied and reloaded",
+        "链式代理已写入，但内核没有响应" => "Proxy chain saved, but core did not respond",
+        "更新集合失败" => "Failed to update provider",
+        "外部控制器已保存" => "External controller saved",
+        "控制器地址不能为空" => "Controller address cannot be empty",
+        "访问密钥不能为空" => "Access secret cannot be empty",
+        "跨域设置已保存" => "CORS settings saved",
+        "已打开 UWP 工具" => "Opened UWP loopback tool",
+        "无法打开 UWP 工具" => "Failed to open UWP loopback tool",
+        "当前系统没有 UWP 工具" => "UWP loopback tool is unavailable on this platform",
+        "测试项已保存" => "Test sites saved",
+        "主题已保存" => "Theme saved",
+        "PAC 已保存" => "PAC script saved",
+        "无法启动 PAC 服务" => "Failed to start PAC server",
+        "请在系统设置中修改代理" => "Configure system proxy in OS settings",
+        "请在系统设置中修改开机自启" => "Configure launch at login in OS settings",
+        "有新版本可用" => "A new version is available",
+        "当前已是最新版本" => "Already up to date",
+        "检查更新失败" => "Failed to check for updates",
+        "没有可下载的安装包" => "No downloadable installer found",
+        "开始下载更新" => "Started downloading update",
+        "正在取消下载" => "Cancelling download",
+        "已取消下载" => "Download cancelled",
+        "下载更新失败" => "Failed to download update",
+        "无法保存安装包" => "Failed to save installer",
+        "安装程序已启动" => "Installer launched",
+        "无法读取内核版本" => "Failed to read core version",
+        "当前系统没有可下载的内核" => "No downloadable core binary for this platform",
+        "内核安装包过大" => "Core package exceeds size limit",
+        "解压内核失败" => "Failed to extract core package",
+        "读取代理失败" => "Failed to fetch proxies",
+        "找不到代理组" => "Proxy group not found",
+        "找不到当前程序" => "Could not locate current executable",
+        "无法重启应用" => "Failed to restart application",
+        other => other,
+    }
+    .to_string()
 }
 
 fn page_icon(page: Page) -> IconName {

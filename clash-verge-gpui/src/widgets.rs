@@ -57,7 +57,7 @@ pub fn muted(cx: &App) -> Hsla {
 }
 
 pub fn subtle(cx: &App) -> Hsla {
-    if dark(cx) { rgb(0x67728A).into() } else { rgb(0x8D98AD).into() }
+    if dark(cx) { rgb(0x8894AC).into() } else { rgb(0x5B667D).into() }
 }
 
 pub fn ink(cx: &App) -> Hsla {
@@ -69,19 +69,43 @@ pub fn accent(cx: &App) -> Hsla {
 }
 
 pub fn success_color() -> Hsla {
-    rgb(0x22C55E).into()
+    rgb(0x16A34A).into()
+}
+
+pub fn success_text(cx: &App) -> Hsla {
+    if dark(cx) { rgb(0x4ADE80).into() } else { rgb(0x15803D).into() }
 }
 
 pub fn warning_color() -> Hsla {
-    rgb(0xF59E0B).into()
+    rgb(0xD97706).into()
+}
+
+pub fn warning_text(cx: &App) -> Hsla {
+    if dark(cx) { rgb(0xFBBF24).into() } else { rgb(0xB45309).into() }
 }
 
 pub fn danger_color() -> Hsla {
-    rgb(0xEF4444).into()
+    rgb(0xDC2626).into()
+}
+
+pub fn danger_text(cx: &App) -> Hsla {
+    if dark(cx) { rgb(0xF87171).into() } else { rgb(0xDC2626).into() }
 }
 
 pub fn info_color() -> Hsla {
     rgb(0x3B82F6).into()
+}
+
+pub(crate) fn relative_luminance(color: Hsla) -> f32 {
+    let c = gpui_kit::Rgba::from(color);
+    let linearize = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
 }
 
 pub fn spin() -> AnyElement {
@@ -263,9 +287,22 @@ fn card_frame(
         .when(clip, |this| this.overflow_hidden())
         .child(header)
         .child(if fill {
-            div().w_full().flex_grow(1.).child(body).into_any_element()
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w(px(0.))
+                .flex_grow(1.)
+                .child(body)
+                .into_any_element()
         } else {
-            body.into_any_element()
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w(px(0.))
+                .child(body)
+                .into_any_element()
         })
         .into_any_element()
 }
@@ -377,6 +414,8 @@ pub fn modal_shell(
         )
         .child(
             div()
+                .flex_1()
+                .min_h(px(0.))
                 .w_full()
                 .max_h(px(max_body_h))
                 .overflow_y_scrollbar()
@@ -522,7 +561,10 @@ pub fn drawer_shell(
     let backdrop = div()
         .id(SharedString::from(format!("drawer-mask-{id}")))
         .absolute()
-        .inset_0()
+        .top(px(HEADER_HEIGHT))
+        .left_0()
+        .right_0()
+        .bottom_0()
         .flex()
         .justify_end()
         .bg(rgb(0x000000).opacity(if dark(cx) { 0.45 } else { 0.25 }))
@@ -713,21 +755,73 @@ pub fn setting_link_icon(
         .into_any_element()
 }
 
+struct StatusPill {
+    text: SharedString,
+    color: Hsla,
+}
+
+fn readable_pill_text(color: Hsla, cx: &App) -> Hsla {
+    if color == success_color() {
+        return success_text(cx);
+    }
+    if color == warning_color() {
+        return warning_text(cx);
+    }
+    if color == danger_color() {
+        return danger_text(cx);
+    }
+    let mut fg = color;
+    if dark(cx) {
+        for _ in 0..10 {
+            if relative_luminance(fg) >= 0.24 || fg.l >= 0.82 {
+                break;
+            }
+            fg.l = (fg.l + 0.05).min(0.82);
+        }
+    } else {
+        for _ in 0..10 {
+            if relative_luminance(fg) <= 0.16 || fg.l <= 0.18 {
+                break;
+            }
+            fg.l = (fg.l - 0.05).max(0.18);
+        }
+    }
+    fg
+}
+
+impl gpui_kit::RenderOnce for StatusPill {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let fg = readable_pill_text(self.color, cx);
+        div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(999.))
+            .bg(self.color.opacity(if dark(cx) { 0.16 } else { 0.12 }))
+            .border_1()
+            .border_color(self.color.opacity(if dark(cx) { 0.30 } else { 0.28 }))
+            .text_xs()
+            .font_medium()
+            .text_color(fg)
+            .child(self.text)
+    }
+}
+
+impl IntoElement for StatusPill {
+    type Element = gpui_kit::ViewElement<Self>;
+
+    fn into_element(self) -> Self::Element {
+        gpui_kit::ViewElement::new(self)
+    }
+}
+
 pub fn status_pill(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(8.))
-        .py(px(2.))
-        .rounded(px(999.))
-        .bg(color.opacity(0.14))
-        .border_1()
-        .border_color(color.opacity(0.28))
-        .text_xs()
-        .font_medium()
-        .text_color(color)
-        .child(text.into())
-        .into_any_element()
+    StatusPill {
+        text: text.into(),
+        color,
+    }
+    .into_any_element()
 }
 
 pub fn proto_badge(text: impl Into<SharedString>, cx: &App) -> AnyElement {
@@ -794,11 +888,12 @@ pub fn empty_state(
         .into_any_element()
 }
 
-pub fn skeleton_line(width_px: f32, height_px: f32) -> AnyElement {
-    Skeleton::new()
+pub fn skeleton_line(id: impl Into<ElementId>, width_px: f32, height_px: f32) -> AnyElement {
+    div()
+        .id(id)
         .w(px(width_px))
         .h(px(height_px))
-        .rounded(px(6.))
+        .child(Skeleton::new().w_full().h_full().rounded(px(6.)))
         .into_any_element()
 }
 
@@ -844,12 +939,12 @@ pub fn delay_text_i18n(ms: Option<i64>, testing: bool, english: bool) -> String 
     }
 }
 
-pub fn delay_color(ms: Option<i64>) -> Hsla {
+pub fn delay_color(ms: Option<i64>, cx: &App) -> Hsla {
     match ms {
-        Some(value) if value > 0 && value < 200 => success_color(),
-        Some(value) if value >= 200 && value < 500 => warning_color(),
-        Some(_) => danger_color(),
-        None => rgb(0x8E8E93).into(),
+        Some(value) if value > 0 && value < 200 => success_text(cx),
+        Some(value) if value >= 200 && value < 500 => warning_text(cx),
+        Some(_) => danger_text(cx),
+        None => muted(cx),
     }
 }
 
@@ -942,7 +1037,7 @@ pub fn traffic_area_chart(
     cx: &App,
 ) -> AnyElement {
     let mut samples = samples.to_vec();
-    if samples.len() < 2 {
+    while samples.len() < 2 {
         samples.insert(0, (0.0, 0.0));
     }
     let len = samples.len();
@@ -950,23 +1045,39 @@ pub fn traffic_area_chart(
         .iter()
         .fold(1024.0_f64, |acc, (up, down)| acc.max(*up).max(*down));
     let total_secs = (minutes.max(1) * 60) as f64;
+    let english = upload_name == "Upload";
     let data: Vec<TrafficPoint> = samples
         .into_iter()
         .enumerate()
         .map(|(i, (up, down))| {
             let secs_ago = ((len - 1 - i) as f64 / (len - 1).max(1) as f64 * total_secs).round() as u64;
             let label: SharedString = if secs_ago == 0 {
-                "Now".into()
+                if english { "Now".into() } else { "现在".into() }
             } else if secs_ago >= 60 {
-                format!("-{}m{}s", secs_ago / 60, secs_ago % 60).into()
-            } else {
+                let mins = secs_ago / 60;
+                let rem = secs_ago % 60;
+                if english {
+                    if rem == 0 {
+                        format!("-{mins}m").into()
+                    } else {
+                        format!("-{mins}m{rem}s").into()
+                    }
+                } else if rem == 0 {
+                    format!("{mins} 分钟前").into()
+                } else {
+                    format!("{mins} 分 {rem} 秒前").into()
+                }
+            } else if english {
                 format!("-{secs_ago}s").into()
+            } else {
+                format!("{secs_ago} 秒前").into()
             };
             TrafficPoint { label, up, down }
         })
         .collect();
 
     let up_color: Hsla = rgb(0xF59E0B).into();
+    let up_text_color: Hsla = warning_text(cx);
     let down_color: Hsla = accent(cx);
     let up_fill = linear_gradient(
         180.,
@@ -1006,7 +1117,7 @@ pub fn traffic_area_chart(
         .y_padding(12.0, 2.0)
         .tooltip_title(|p| p.label.clone())
         .tooltip_value(|_, _, val| speed(val.max(0.0) as u64).into())
-        .tooltip_value_color(move |_, idx, _| if idx == 0 { down_color } else { up_color });
+        .tooltip_value_color(move |_, idx, _| if idx == 0 { down_color } else { up_text_color });
 
     div().w_full().h(px(height)).child(chart).into_any_element()
 }
@@ -1014,7 +1125,7 @@ pub fn traffic_area_chart(
 /// Compact gradient sparkline for the sidebar footer.
 pub fn sidebar_sparkline(samples: &[(f64, f64)], height: f32, cx: &App) -> AnyElement {
     let mut samples = samples.to_vec();
-    if samples.len() < 2 {
+    while samples.len() < 2 {
         samples.insert(0, (0.0, 0.0));
     }
     let max = samples

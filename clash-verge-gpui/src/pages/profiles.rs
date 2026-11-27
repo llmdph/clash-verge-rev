@@ -16,7 +16,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
@@ -124,6 +124,7 @@ impl VergeApp {
             self.set_mark("profile-kind", "remote");
         }
         set_input(&self.name_input, "", window, cx);
+        set_input(&self.url_input, "", window, cx);
         self.name_draft.clear();
     }
 
@@ -179,7 +180,7 @@ impl VergeApp {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .font_family("Consolas")
+                                .font_family(cx.theme().mono_font_family.clone())
                                 .text_xs()
                                 .whitespace_normal()
                                 .text_color(ink(cx))
@@ -372,31 +373,8 @@ impl VergeApp {
                             .disabled(selected == 0)
                             .label(self.say("删除选中", "Delete Selected"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let picked = this
-                                    .selectable_profiles()
-                                    .into_iter()
-                                    .filter(|item| this.marked(&format!("sel-{}", item.uid)))
-                                    .map(|item| (item.uid, item.current))
-                                    .collect::<Vec<_>>();
-                                let reload = picked.iter().any(|(_, on)| *on);
-                                for (uid, _) in picked {
-                                    this.request(
-                                        format!("profile:{uid}"),
-                                        Cmd::DeleteProfile(uid),
-                                    );
-                                }
-                                if reload {
-                                    this.request("reload", Cmd::ReloadRuntime);
-                                }
-                                this.clear_selection();
-                                this.set_mark("profile-batch", "0");
-                                this.toast(
-                                    true,
-                                    this.say(
-                                        "选中的订阅已成功删除",
-                                        "Selected profiles deleted successfully",
-                                    ),
-                                );
+                                this.set_mark("profile-new", "0");
+                                this.set_mark("profile-dialog", "batch-delete");
                                 cx.notify();
                             })),
                     )
@@ -992,12 +970,12 @@ impl VergeApp {
             line(cx)
         };
         let card_fill = if current {
-            accent(cx).opacity(0.06)
+            card_bg(cx).blend(accent(cx).opacity(if dark(cx) { 0.14 } else { 0.06 }))
         } else {
             card_bg(cx)
         };
         let hover_fill = if current {
-            accent(cx).opacity(0.09)
+            card_bg(cx).blend(accent(cx).opacity(if dark(cx) { 0.19 } else { 0.10 }))
         } else {
             hover_bg(cx).opacity(0.55)
         };
@@ -1037,7 +1015,7 @@ impl VergeApp {
                         div()
                             .text_size(px(11.))
                             .font_medium()
-                            .text_color(success_color())
+                            .text_color(widgets::success_text(cx))
                             .child(self.say("当前", "Active")),
                     ),
             )
@@ -1085,8 +1063,10 @@ impl VergeApp {
             .border_1()
             .border_color(border)
             .when(!dark(cx), |s| s.shadow_xs())
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_fill).border_color(hover_border))
+            .when(batch || !current, |s| {
+                s.cursor_pointer()
+                    .hover(move |s| s.bg(hover_fill).border_color(hover_border))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if batch {
                     this.toggle_mark(&format!("sel-{click_uid}"));
@@ -1205,23 +1185,29 @@ impl VergeApp {
                         .child(
                             h_flex()
                                 .w_full()
+                                .min_w(px(0.))
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     h_flex()
+                                        .min_w(px(0.))
                                         .items_center()
                                         .gap(px(6.))
                                         .child(
                                             div()
+                                                .min_w(px(0.))
                                                 .text_xs()
                                                 .font_medium()
+                                                .text_ellipsis()
                                                 .text_color(ink(cx))
                                                 .child(traffic),
                                         )
                                         .when(profile.total > 0, |row| {
                                             row.child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .text_size(px(11.))
                                                     .text_color(bar_color)
                                                     .child(format!("{percent:.0}%")),
@@ -1231,11 +1217,17 @@ impl VergeApp {
                                 .when(profile.expire > 0, |row| {
                                     row.child(
                                         h_flex()
+                                            .flex_shrink_0()
                                             .items_center()
                                             .gap(px(4.))
                                             .text_color(muted(cx))
                                             .child(Icon::new(IconName::Calendar).xsmall())
-                                            .child(div().text_size(px(11.)).child(expire)),
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .whitespace_nowrap()
+                                                    .child(expire),
+                                            ),
                                     )
                                 }),
                         )
@@ -1416,6 +1408,7 @@ impl VergeApp {
             "new" => self.create_profile_modal(cx),
             "info" => self.edit_info_modal(cx),
             "qr" => self.qr_share_modal(cx),
+            "batch-delete" => self.batch_delete_confirm_modal(cx),
             _ => self.delete_confirm_modal(cx),
         }
     }
@@ -1482,7 +1475,7 @@ impl VergeApp {
                                 .text_color(muted(cx))
                                 .child(self.say("订阅链接", "Subscription URL")),
                         )
-                        .child(Input::new(&self.import_input).small())
+                        .child(Input::new(&self.url_input).small())
                         .child(
                             div()
                                 .text_size(px(11.))
@@ -1556,7 +1549,7 @@ impl VergeApp {
                             }
                         };
                         if kind == "remote" {
-                            let text = this.import_input.read(cx).value().to_string();
+                            let text = this.url_input.read(cx).value().to_string();
                             if !text.trim().is_empty() {
                                 this.import_source(text);
                                 this.close_profile_dialog();
@@ -1609,6 +1602,7 @@ impl VergeApp {
             .find(|item| item.uid == uid)
             .cloned();
         let Some(profile) = profile else {
+            self.close_profile_dialog();
             return div().into_any_element();
         };
 
@@ -1688,14 +1682,14 @@ impl VergeApp {
                         .child(form_switch(
                             self,
                             "form-with",
-                            "",
+                            "form-self",
                             self.say("使用系统代理更新", "Use System Proxy"),
                             cx,
                         ))
                         .child(form_switch(
                             self,
                             "form-self",
-                            "",
+                            "form-with",
                             self.say("使用内核代理更新", "Use Clash Proxy"),
                             cx,
                         ))
@@ -1784,7 +1778,7 @@ impl VergeApp {
         modal_shell(
             "profile-info",
             480.,
-            500.,
+            440.,
             self.say("编辑配置信息", "Edit Profile Info"),
             Some((IconName::SquarePen, accent(cx))),
             move |_, cx| {
@@ -1808,18 +1802,13 @@ impl VergeApp {
             .iter()
             .find(|item| item.uid == uid)
             .cloned();
-        let raw_url = profile
-            .as_ref()
-            .map(|item| item.url.clone())
-            .unwrap_or_default();
-        let qr_url = profile
-            .as_ref()
-            .map(|item| share_link(&item.url, &item.name))
-            .unwrap_or_default();
-        let prof_name = profile
-            .as_ref()
-            .map(|item| item.name.clone())
-            .unwrap_or_default();
+        let Some(profile) = profile else {
+            self.close_profile_dialog();
+            return div().into_any_element();
+        };
+        let raw_url = profile.url.clone();
+        let qr_url = share_link(&profile.url, &profile.name);
+        let prof_name = profile.name.clone();
         let copy_url = if !raw_url.is_empty() {
             raw_url.clone()
         } else {
@@ -1833,6 +1822,7 @@ impl VergeApp {
             .when(!prof_name.is_empty(), |col| {
                 col.child(
                     div()
+                        .max_w_full()
                         .text_sm()
                         .font_semibold()
                         .text_color(ink(cx))
@@ -1918,6 +1908,7 @@ impl VergeApp {
             .find(|item| item.uid == uid)
             .cloned();
         let Some(profile) = profile else {
+            self.close_profile_dialog();
             return div().into_any_element();
         };
         let uid_yes = profile.uid.clone();
@@ -2002,6 +1993,145 @@ impl VergeApp {
             400.,
             280.,
             self.say("确认删除", "Confirm Deletion"),
+            Some((IconName::Trash, danger_color())),
+            move |_, cx| {
+                app.update(cx, |this, cx| {
+                    this.close_profile_dialog();
+                    cx.notify();
+                });
+            },
+            body,
+            Some(footer),
+            cx,
+        )
+    }
+
+    fn batch_delete_confirm_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let app = cx.entity();
+        let picked = self
+            .selectable_profiles()
+            .into_iter()
+            .filter(|item| self.marked(&format!("sel-{}", item.uid)))
+            .collect::<Vec<_>>();
+        if picked.is_empty() {
+            self.close_profile_dialog();
+            return div().into_any_element();
+        }
+        let count = picked.len();
+        let preview_names: Vec<String> = picked.iter().take(4).map(|p| p.name.clone()).collect();
+        let overflow = count.saturating_sub(preview_names.len());
+        let prompt = if self.en() {
+            format!(
+                "Are you sure you want to delete {count} selected profile(s)? This action cannot be undone."
+            )
+        } else {
+            format!("确定要删除选中的 {count} 个订阅配置吗？此操作不可恢复。")
+        };
+
+        let body = v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_2()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(danger_color().opacity(0.09))
+                    .border_1()
+                    .border_color(danger_color().opacity(0.26))
+                    .child(
+                        div()
+                            .pt(px(1.))
+                            .text_color(danger_color())
+                            .child(Icon::new(IconName::CircleAlert).small()),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .text_color(ink(cx))
+                                    .child(prompt),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap(px(2.))
+                                    .children(preview_names.into_iter().map(|name| {
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted(cx))
+                                            .text_ellipsis()
+                                            .child(format!("• {name}"))
+                                    }))
+                                    .when(overflow > 0, |col| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(subtle(cx))
+                                                .child(if self.en() {
+                                                    format!("… and {overflow} more")
+                                                } else {
+                                                    format!("… 以及另外 {overflow} 个")
+                                                }),
+                                        )
+                                    }),
+                            ),
+                    ),
+            );
+
+        let footer = h_flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("batch-del-cancel")
+                    .small()
+                    .ghost()
+                    .label(self.say("取消", "Cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_profile_dialog();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("batch-del-confirm")
+                    .small()
+                    .danger()
+                    .icon(IconName::Trash)
+                    .label(self.say("确认删除", "Delete"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let targets = this
+                            .selectable_profiles()
+                            .into_iter()
+                            .filter(|item| this.marked(&format!("sel-{}", item.uid)))
+                            .map(|item| (item.uid, item.current))
+                            .collect::<Vec<_>>();
+                        let reload = targets.iter().any(|(_, on)| *on);
+                        for (uid, _) in targets {
+                            this.request(format!("profile:{uid}"), Cmd::DeleteProfile(uid));
+                        }
+                        if reload {
+                            this.request("reload", Cmd::ReloadRuntime);
+                        }
+                        this.clear_selection();
+                        this.set_mark("profile-batch", "0");
+                        this.close_profile_dialog();
+                        cx.notify();
+                    })),
+            )
+            .into_any_element();
+
+        modal_shell(
+            "profile-batch-delete",
+            420.,
+            320.,
+            self.say("批量删除确认", "Confirm Batch Deletion"),
             Some((IconName::Trash, danger_color())),
             move |_, cx| {
                 app.update(cx, |this, cx| {
@@ -2102,7 +2232,7 @@ impl VergeApp {
         }
     }
 
-    fn import_source(&mut self, text: String) {
+    pub(crate) fn import_source(&mut self, text: String) {
         let text = text.trim().to_string();
         if text.is_empty() {
             return;
@@ -2510,27 +2640,51 @@ fn qr_block(url: &str, cx: &mut Context<VergeApp>) -> AnyElement {
     } else {
         4.0
     };
-    let mut rows = Vec::with_capacity(width);
-    for y in 0..width {
-        let mut row = h_flex();
-        for x in 0..width {
-            let dark_cell = matches!(code[(x, y)], qrcode::Color::Dark);
-            row = row.child(
-                div()
-                    .w(px(cell))
-                    .h(px(cell))
-                    .bg(if dark_cell { rgb(0x111111) } else { rgb(0xFFFFFF) }),
-            );
-        }
-        rows.push(row);
-    }
-    v_flex()
-        .gap_0()
+    let total = width as f32 * cell;
+    let dark_cells: Vec<bool> = code
+        .to_colors()
+        .into_iter()
+        .map(|c| matches!(c, qrcode::Color::Dark))
+        .collect();
+
+    // Paint the entire QR matrix on one canvas instead of mounting thousands of per-module divs.
+    let qr_canvas = gpui_kit::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let fg: gpui_kit::Hsla = rgb(0x111111).into();
+            for y in 0..width {
+                let row_offset = y * width;
+                let mut x = 0;
+                while x < width {
+                    if !dark_cells[row_offset + x] {
+                        x += 1;
+                        continue;
+                    }
+                    let start_x = x;
+                    while x < width && dark_cells[row_offset + x] {
+                        x += 1;
+                    }
+                    let rect = gpui_kit::Bounds::new(
+                        gpui_kit::point(
+                            bounds.origin.x + px(start_x as f32 * cell),
+                            bounds.origin.y + px(y as f32 * cell),
+                        ),
+                        gpui_kit::size(px((x - start_x) as f32 * cell), px(cell)),
+                    );
+                    window.paint_quad(gpui_kit::fill(rect, fg));
+                }
+            }
+        },
+    )
+    .w(px(total))
+    .h(px(total));
+
+    div()
         .p(px(14.))
         .bg(rgb(0xFFFFFF))
         .rounded(px(14.))
         .border_1()
         .border_color(line(cx))
-        .children(rows)
+        .child(qr_canvas)
         .into_any_element()
 }

@@ -12,7 +12,7 @@ const GEO_FILES: [&str; 4] = ["Country.mmdb", "ASN.mmdb", "geoip.dat", "geosite.
 /// Asks the installed service to start the core. Does not stop or reinstall that service.
 pub async fn start_privileged_core(home: &Path, core: &Path, controller: &str, secret: &str, tun: bool) -> Result<ServiceSession> {
     let credentials = owner_credentials(home)?;
-    let token = random_token();
+    let token = random_token()?;
     let request = StartClashRequest {
         runtime: RuntimeBundle {
             yaml: service_yaml(home, controller, secret, tun)?,
@@ -30,7 +30,11 @@ pub async fn start_privileged_core(home: &Path, core: &Path, controller: &str, s
         if response.message.contains("still running") || response.message.contains("second core") {
             anyhow::bail!("已经有内核在运行");
         }
-        anyhow::bail!("服务没有启动内核");
+        let detail = response.message.trim();
+        if detail.is_empty() {
+            anyhow::bail!("服务没有启动内核");
+        }
+        anyhow::bail!("服务没有启动内核: {detail}");
     }
     let generation = response
         .data
@@ -70,7 +74,9 @@ fn service_yaml(home: &Path, controller: &str, secret: &str, tun: bool) -> Resul
     let controller = controller.trim();
     let controller = if controller.is_empty() { "127.0.0.1:9097" } else { controller };
     root.insert(Value::String("external-controller".into()), Value::String(controller.into()));
-    if !secret.is_empty() {
+    if secret.is_empty() {
+        root.remove(&Value::String("secret".into()));
+    } else {
         root.insert(Value::String("secret".into()), Value::String(secret.into()));
     }
     let tun_key = Value::String("tun".into());
@@ -122,17 +128,27 @@ fn owner_token(home: &Path) -> Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn random_token() -> String {
-    let mut bytes = [0_u8; 32];
-    unsafe {
-        let _ = SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32);
+#[cfg(windows)]
+fn random_token() -> Result<String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
     }
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut bytes = [0_u8; 32];
+    let ok = unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) };
+    if ok == 0 {
+        anyhow::bail!("无法生成安全会话令牌");
+    }
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
+#[cfg(not(windows))]
+fn random_token() -> Result<String> {
+    use std::io::Read as _;
+    let mut bytes = [0_u8; 32];
+    let mut file = std::fs::File::open("/dev/urandom").context("无法生成安全会话令牌")?;
+    file.read_exact(&mut bytes).context("无法生成安全会话令牌")?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 #[cfg(windows)]
@@ -150,12 +166,19 @@ fn current_sid() -> Result<String> {
         }
         let mut required = 0_u32;
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut required);
-        if required == 0 {
+        let min_size = std::mem::size_of::<TOKEN_USER>();
+        if (required as usize) < min_size {
             let _ = CloseHandle(token);
             anyhow::bail!("无法确认当前用户");
         }
-        let mut buffer = vec![0_u8; required as usize];
-        if GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), required, &mut required) == 0 {
+        // Align backing storage for TOKEN_USER pointer fields.
+        let words = (required as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buffer = vec![0_usize; words];
+        let byte_len = (buffer.len() * std::mem::size_of::<usize>()) as u32;
+        let mut written = 0_u32;
+        if GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), byte_len, &mut written) == 0
+            || (written as usize) < min_size
+        {
             let _ = CloseHandle(token);
             anyhow::bail!("无法确认当前用户");
         }

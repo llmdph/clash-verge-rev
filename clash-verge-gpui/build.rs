@@ -14,7 +14,14 @@ fn embed_windows_resources() {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
+
     let Some(rc_exe) = find_rc_exe() else {
+        if is_release {
+            panic!(
+                "rc.exe not found; release builds require Windows SDK rc.exe to embed icon and version resources"
+            );
+        }
         println!("cargo:warning=rc.exe not found; skipping Windows icon embedding");
         return;
     };
@@ -27,6 +34,12 @@ fn embed_windows_resources() {
         .join("icons")
         .join("icon.ico");
     if !icon_src.is_file() {
+        if is_release {
+            panic!(
+                "icon.ico not found at {}; release builds require an embedded icon",
+                icon_src.display()
+            );
+        }
         println!("cargo:warning=icon.ico not found at {}", icon_src.display());
         return;
     }
@@ -34,13 +47,23 @@ fn embed_windows_resources() {
     // Copy icon into OUT_DIR and invoke rc.exe with cwd=OUT_DIR and pure-ASCII filenames
     // so rc.exe never chokes on non-ASCII workspace paths.
     let icon_dst = out_dir.join("app.ico");
-    if fs::copy(&icon_src, &icon_dst).is_err() {
+    if let Err(err) = fs::copy(&icon_src, &icon_dst) {
+        if is_release {
+            panic!(
+                "failed to copy {} to {}: {err}",
+                icon_src.display(),
+                icon_dst.display()
+            );
+        }
+        println!("cargo:warning=failed to copy icon.ico: {err}");
         return;
     }
 
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.6.0".into());
-    let mut parts = version
+    let numeric = version.split(['-', '+']).next().unwrap_or("0.0.0");
+    let mut parts = numeric
         .split('.')
+        .take(4)
         .map(|s| s.parse::<u16>().unwrap_or(0))
         .collect::<Vec<_>>();
     while parts.len() < 4 {
@@ -84,7 +107,11 @@ END
 
     let rc_path = out_dir.join("app.rc");
     let res_path = out_dir.join("app.res");
-    if fs::write(&rc_path, rc_content).is_err() {
+    if let Err(err) = fs::write(&rc_path, rc_content) {
+        if is_release {
+            panic!("failed to write {}: {err}", rc_path.display());
+        }
+        println!("cargo:warning=failed to write app.rc: {err}");
         return;
     }
 
@@ -98,9 +125,18 @@ END
             println!("cargo:rustc-link-arg-bins={}", res_path.display());
         }
         Ok(s) => {
+            if is_release {
+                panic!(
+                    "rc.exe failed with status {s} or did not produce {}",
+                    res_path.display()
+                );
+            }
             println!("cargo:warning=rc.exe exited with status {s}");
         }
         Err(err) => {
+            if is_release {
+                panic!("failed to run rc.exe ({}): {err}", rc_exe.display());
+            }
             println!("cargo:warning=failed to run rc.exe: {err}");
         }
     }
@@ -114,9 +150,9 @@ fn find_rc_exe() -> Option<std::path::PathBuf> {
         return Some(PathBuf::from("rc.exe"));
     }
 
-    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        Ok("x86") => "x86",
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86" => "x86",
         _ => "x64",
     };
 

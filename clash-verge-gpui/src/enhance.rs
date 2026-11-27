@@ -310,6 +310,12 @@ fn eval_script(script: &str, config: Mapping, name: &str) -> (Result<Mapping, St
         return (Err("script config is too large".into()), Vec::new());
     }
     let mut context = Context::default();
+    {
+        let limits = context.runtime_limits_mut();
+        limits.set_loop_iteration_limit(2_000_000);
+        limits.set_recursion_limit(256);
+        limits.set_stack_size_limit(4096);
+    }
     let outputs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let log_outputs = Arc::clone(&outputs);
     let _ = context.register_global_builtin_callable("__verge_log__".into(), 2, unsafe {
@@ -339,9 +345,19 @@ fn eval_script(script: &str, config: Mapping, name: &str) -> (Result<Mapping, St
     {
         return (Err("script config bind failed".into()), take_logs(&outputs));
     }
-    let safe_name = name.replace('\\', "\\\\").replace('\'', "\\'");
+    if context
+        .register_global_property(
+            js_string!("__verge_profile_name__"),
+            JsValue::from(JsString::from(name.to_string())),
+            Attribute::all(),
+        )
+        .is_err()
+    {
+        return (Err("script profile name bind failed".into()), take_logs(&outputs));
+    }
+    // Newline before the invocation prevents a trailing line comment in `script` from swallowing it.
     let code = format!(
-        "try{{{script};JSON.stringify(main(JSON.parse(globalThis.__verge_config__),'{safe_name}')||'')}}catch(err){{`__error_flag__ ${{err.toString()}}`}}"
+        "try{{\n{script}\n;JSON.stringify(main(JSON.parse(globalThis.__verge_config__),globalThis.__verge_profile_name__)||'')}}catch(err){{`__error_flag__ ${{err.toString()}}`}}"
     );
     let Ok(result) = context.eval(Source::from_bytes(code.as_str())) else {
         return (Err("script failed".into()), take_logs(&outputs));
@@ -355,31 +371,20 @@ fn eval_script(script: &str, config: Mapping, name: &str) -> (Result<Mapping, St
     if let Some(reason) = result.strip_prefix("__error_flag__") {
         return (Err(reason.trim().to_string()), take_logs(&outputs));
     }
-    let Ok(value) = serde_yaml_ng::from_str::<Value>(result.trim().trim_matches('"')) else {
-        return (Err("script result is not yaml".into()), take_logs(&outputs));
+    let Ok(value) = serde_json::from_str::<Value>(&result) else {
+        return (Err("script result is not valid json".into()), take_logs(&outputs));
     };
     (value.as_mapping().cloned().ok_or_else(|| "script did not return an object".into()), take_logs(&outputs))
 }
 
 fn lower_mapping(map: Mapping) -> Mapping {
-    match lower_value(Value::Mapping(map)) {
-        Value::Mapping(map) => map,
-        _ => Mapping::new(),
+    // Only normalize top-level Clash keys so case-sensitive nested keys
+    // (proxy-providers, rule-providers, headers, hosts) remain intact.
+    let mut out = Mapping::new();
+    for (key, value) in map {
+        out.insert(lower_key(key), value);
     }
-}
-
-fn lower_value(value: Value) -> Value {
-    match value {
-        Value::Mapping(map) => {
-            let mut out = Mapping::new();
-            for (key, value) in map {
-                out.insert(lower_key(key), lower_value(value));
-            }
-            Value::Mapping(out)
-        }
-        Value::Sequence(seq) => Value::Sequence(seq.into_iter().map(lower_value).collect()),
-        other => other,
-    }
+    out
 }
 
 fn lower_key(key: Value) -> Value {
@@ -444,9 +449,12 @@ struct Owned {
 }
 
 fn owned_fields(config: &Mapping, dns_lock: Option<&DnsLock>) -> Owned {
-    let tun_keys = TUN_KEYS.to_vec();
+    #[cfg(target_os = "linux")]
+    let mut tun_keys = TUN_KEYS.to_vec();
     #[cfg(target_os = "linux")]
     tun_keys.push("auto-redirect");
+    #[cfg(not(target_os = "linux"))]
+    let tun_keys = TUN_KEYS.to_vec();
     Owned {
         plane: CONTROL_KEYS.iter().map(|key| (*key, field(config, key))).collect(),
         tun: tun_keys.into_iter().map(|key| (key.to_string(), tun_field(config, key))).collect(),

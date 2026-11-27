@@ -95,7 +95,9 @@ pub fn spring_width(
     window: &mut Window,
     cx: &mut App,
 ) -> Pixels {
-    let value = spring(id, target, cx.theme().motion_tokens().spring_move, window, cx);
+    // Critically damped so the sidebar settles cleanly without width overshoot.
+    let motion = cx.theme().motion_tokens().spring_move.with_damping(1.0);
+    let value = spring(id, target, motion, window, cx);
     px(value.max(0.0))
 }
 
@@ -111,41 +113,38 @@ pub fn spring_chevron_angle(
     radians(angle)
 }
 
-/// Live status dot with breathing halo when active.
+/// Live status dot with breathing halo inside a fixed 12x12 container to prevent layout shift.
 pub fn pulsing_dot(id: impl Into<ElementId>, color: Hsla, active: bool) -> AnyElement {
-    if !active {
-        return div()
-            .w(px(7.))
-            .h(px(7.))
-            .rounded(px(999.))
-            .flex_shrink_0()
-            .bg(color)
-            .into_any_element();
-    }
-    let halo = div()
-        .absolute()
-        .inset_0()
-        .rounded(px(999.))
-        .bg(color.opacity(0.45))
-        .with_animation(
-            id,
-            Animation::new(Duration::from_millis(1600))
-                .repeat()
-                .with_easing(bounce(ease_in_out)),
-            move |el, delta| {
-                let alpha = 0.15 + delta * 0.45;
-                el.bg(color.opacity(alpha))
-            },
-        );
-    div()
+    let mut container = div()
         .relative()
         .w(px(12.))
         .h(px(12.))
         .flex()
         .items_center()
         .justify_center()
-        .flex_shrink_0()
-        .child(halo)
+        .flex_shrink_0();
+    if active {
+        let halo = div()
+            .absolute()
+            .inset_0()
+            .rounded(px(999.))
+            .bg(color.opacity(0.45))
+            .with_animation(
+                id,
+                Animation::new(Duration::from_millis(1600))
+                    .repeat()
+                    .with_max_fps(20.)
+                    .with_easing(bounce(ease_in_out)),
+                move |el, delta| {
+                    let alpha = 0.15 + delta * 0.45;
+                    el.bg(color.opacity(alpha))
+                },
+            );
+        container = container.child(halo);
+    } else {
+        let _ = id;
+    }
+    container
         .child(
             div()
                 .w(px(6.))
@@ -163,7 +162,9 @@ pub fn spinning_icon(id: impl Into<ElementId>, icon: IconName, color: Hsla) -> A
         .text_color(color)
         .with_animation(
             id,
-            Animation::new(Duration::from_millis(900)).repeat(),
+            Animation::new(Duration::from_millis(900))
+                .repeat_synced()
+                .with_max_fps(30.0),
             |el, delta| el.rotate(radians(delta * std::f32::consts::TAU)),
         )
         .into_any_element()
