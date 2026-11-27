@@ -11,9 +11,12 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement, SharedString, Window, div, linear_color_stop, linear_gradient, px,
-    rgb,
+    MouseButton, ParentElement, SharedString, Window, WindowControlArea, div, linear_color_stop,
+    linear_gradient, px, rgb,
 };
+
+pub const HEADER_HEIGHT: f32 = 52.0;
+const WIN_CONTROLS_RESERVE: f32 = if cfg!(target_os = "macos") { 20.0 } else { 148.0 };
 
 // ── Color & Surface Palette ──────────────────────────────────────────────────
 
@@ -151,11 +154,12 @@ fn page_header(
     actions: impl IntoElement,
 ) -> AnyElement {
     h_flex()
-        .h(px(56.))
+        .h(px(HEADER_HEIGHT))
         .w_full()
         .min_w(px(0.))
         .flex_none()
-        .px(px(20.))
+        .pl(px(20.))
+        .pr(px(WIN_CONTROLS_RESERVE))
         .items_center()
         .justify_between()
         .gap_3()
@@ -163,14 +167,20 @@ fn page_header(
         .border_b_1()
         .border_color(line(cx))
         .child(
-            div()
+            h_flex()
                 .flex_1()
-                .min_w(px(0.))
-                .text_lg()
-                .font_semibold()
-                .text_ellipsis()
-                .text_color(ink(cx))
-                .child(title.into()),
+                .h_full()
+                .min_w(px(48.))
+                .items_center()
+                .window_control_area(WindowControlArea::Drag)
+                .child(
+                    div()
+                        .text_lg()
+                        .font_semibold()
+                        .text_ellipsis()
+                        .text_color(ink(cx))
+                        .child(title.into()),
+                ),
         )
         .child(h_flex().flex_shrink_0().gap_2().items_center().child(actions))
         .into_any_element()

@@ -8,11 +8,12 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClickEvent, Context, Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Window, div, px, rgb,
+    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Window, WindowControlArea,
+    div, px, rgb,
 };
 
 use crate::bridge::{self, open_url};
@@ -1043,7 +1044,6 @@ impl Render for VergeApp {
             .bg(page_bg(cx))
             .text_color(ink(cx))
             .font_family(font)
-            .child(TitleBar::new())
             .child(
                 div()
                     .flex()
@@ -1066,6 +1066,7 @@ impl Render for VergeApp {
                             .child(self.body(window, cx)),
                     ),
             )
+            .children(self.window_controls(window, cx))
             .children(self.toast_stack(cx))
             .children(self.viewer_layer(window, cx))
             .children(if self.home_settings {
@@ -1156,20 +1157,22 @@ impl VergeApp {
             gpui_kit::linear_color_stop(rgb(0x6366F1), 1.),
         );
         h_flex()
-            .h(px(56.))
+            .h(px(widgets::HEADER_HEIGHT))
             .px(px(if compact { 12. } else { 14. }))
             .items_center()
             .justify_between()
             .gap_2()
             .flex_none()
             .border_b_1()
-            .border_color(line(cx).opacity(0.6))
+            .border_color(line(cx))
             .child(
                 h_flex()
                     .flex_1()
+                    .h_full()
                     .items_center()
                     .gap_2()
                     .min_w(px(0.))
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .relative()
@@ -1738,9 +1741,90 @@ impl VergeApp {
             .collect();
 
         let mut stack = v_flex().absolute().gap_2();
-        stack = if bottom { stack.bottom(px(18.)) } else { stack.top(px(52.)) };
+        stack = if bottom { stack.bottom(px(18.)) } else { stack.top(px(62.)) };
         stack = if left { stack.left(px(84.)) } else { stack.right(px(20.)) };
         Some(stack.children(items))
+    }
+
+    fn window_controls(&self, window: &Window, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if cfg!(target_os = "macos") {
+            return None;
+        }
+        let maximized = window.is_maximized();
+        let hover_fill = hover_bg(cx);
+        let close_hover = danger_color();
+        let fg = muted(cx);
+        let fg_hover = ink(cx);
+        let is_windows = cfg!(target_os = "windows");
+
+        let min_btn = div()
+            .id("win-ctrl-min")
+            .w(px(44.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(fg)
+            .hover(move |s| s.bg(hover_fill).text_color(fg_hover))
+            .when(is_windows, |d| d.window_control_area(WindowControlArea::Min))
+            .when(!is_windows, |d| {
+                d.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.minimize_window())
+            })
+            .child(Icon::new(IconName::WindowMinimize).xsmall());
+
+        let max_btn = div()
+            .id("win-ctrl-max")
+            .w(px(44.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(fg)
+            .hover(move |s| s.bg(hover_fill).text_color(fg_hover))
+            .when(is_windows, |d| d.window_control_area(WindowControlArea::Max))
+            .when(!is_windows, |d| {
+                d.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.zoom_window())
+            })
+            .child(
+                Icon::new(if maximized {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                })
+                .xsmall(),
+            );
+
+        let close_btn = div()
+            .id("win-ctrl-close")
+            .w(px(44.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(fg)
+            .hover(move |s| s.bg(close_hover).text_color(rgb(0xFFFFFF)))
+            .when(is_windows, |d| d.window_control_area(WindowControlArea::Close))
+            .when(!is_windows, |d| {
+                d.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.remove_window())
+            })
+            .child(Icon::new(IconName::WindowClose).xsmall());
+
+        Some(
+            h_flex()
+                .absolute()
+                .top_0()
+                .right_0()
+                .h(px(widgets::HEADER_HEIGHT - 1.0))
+                .items_center()
+                .child(div().w(px(1.)).h(px(18.)).mr(px(4.)).bg(line(cx)))
+                .child(min_btn)
+                .child(max_btn)
+                .child(close_btn)
+                .into_any_element(),
+        )
     }
 
     pub(crate) fn close_viewer(&mut self) {
