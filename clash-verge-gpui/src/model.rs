@@ -442,6 +442,7 @@ pub struct ProxyGroup {
     pub now: String,
     pub fixed: String,
     pub icon: String,
+    pub hidden: bool,
     pub nodes: Vec<ProxyNode>,
 }
 

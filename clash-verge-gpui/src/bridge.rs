@@ -953,7 +953,13 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
             Cmd::DeleteBackup(name) => { self.store.delete_backup(&name)?; Ok(Effect::notice("备份已删除")) }
             Cmd::OpenDir(kind) => {
                 let path = match kind {
-                    DirKind::App | DirKind::Core => self.store.home.clone(),
+                    DirKind::App => self.store.home.clone(),
+                    DirKind::Core => {
+                        let verge = self.store.load().verge;
+                        find_core_binary(&verge.clash_core)
+                            .and_then(|p| p.parent().map(Path::to_path_buf))
+                            .unwrap_or_else(|| self.store.home.clone())
+                    }
                     DirKind::Logs => self.store.home.join("logs"),
                 };
                 let _ = std::fs::create_dir_all(&path);
@@ -1109,6 +1115,7 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
     }
 
     async fn shutdown_for_exit(&mut self) {
+        crate::tray::shutdown();
         let mut verge = self.store.load().verge;
         if verge.system_proxy {
             verge.system_proxy = false;
@@ -1805,6 +1812,7 @@ fn parse_groups(body: &Json, mode: &str) -> Vec<ProxyGroup> {
             now: item["now"].as_str().unwrap_or("").to_string(),
             fixed: item["fixed"].as_str().unwrap_or("").to_string(),
             icon: item["icon"].as_str().unwrap_or("").to_string(),
+            hidden: item["hidden"].as_bool().unwrap_or(false),
             name,
             nodes,
         }
