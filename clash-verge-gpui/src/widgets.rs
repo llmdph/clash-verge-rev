@@ -293,7 +293,7 @@ pub fn section_card_icon(
                         .child(title.into()),
                 ),
         )
-        .child(v_flex().p(px(8.)).child(body))
+        .child(v_flex().p(px(10.)).child(body))
         .into_any_element()
 }
 
@@ -584,54 +584,120 @@ pub fn setting_row(
     h_flex()
         .w_full()
         .min_h(px(42.))
-        .px(px(10.))
-        .py(px(4.))
-        .rounded(px(8.))
+        .px(px(12.))
+        .py(px(6.))
+        .rounded(px(9.))
         .items_center()
         .justify_between()
         .gap_3()
-        .hover(|this| this.bg(hover_bg(cx).opacity(0.65)))
+        .hover(|this| this.bg(hover_bg(cx).opacity(0.6)))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .text_sm()
+                .font_medium()
                 .text_color(ink(cx))
                 .child(label.into()),
         )
-        .child(control)
+        .child(h_flex().flex_shrink_0().items_center().child(control))
         .into_any_element()
 }
 
-pub fn setting_link(
-    cx: &App,
+pub fn setting_row_desc(
     label: impl Into<SharedString>,
-    hint: impl Into<SharedString>,
+    desc: impl Into<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_h(px(52.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(9.))
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .hover(|this| this.bg(hover_bg(cx).opacity(0.6)))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(ink(cx))
+                        .child(label.into()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted(cx))
+                        .whitespace_normal()
+                        .child(desc.into()),
+                ),
+        )
+        .child(h_flex().flex_shrink_0().items_center().child(control))
+        .into_any_element()
+}
+
+pub fn setting_link_icon(
+    cx: &App,
+    icon: IconName,
+    icon_color: Hsla,
+    label: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
 ) -> AnyElement {
     h_flex()
         .w_full()
         .min_h(px(42.))
-        .px(px(10.))
-        .py(px(4.))
-        .rounded(px(8.))
+        .px(px(12.))
+        .py(px(6.))
+        .rounded(px(9.))
         .items_center()
         .justify_between()
         .gap_3()
         .cursor_pointer()
-        .hover(|this| this.bg(hover_bg(cx)))
+        .hover(|this| this.bg(hover_bg(cx).opacity(0.75)))
         .child(
-            div()
+            h_flex()
                 .flex_1()
                 .min_w(px(0.))
-                .text_sm()
-                .text_color(ink(cx))
-                .child(label.into()),
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w(px(26.))
+                        .h(px(26.))
+                        .rounded(px(7.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(icon_color.opacity(0.12))
+                        .text_color(icon_color)
+                        .child(Icon::new(icon).xsmall()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_sm()
+                        .font_medium()
+                        .text_color(ink(cx))
+                        .text_ellipsis()
+                        .child(label.into()),
+                ),
         )
         .child(
             h_flex()
+                .flex_shrink_0()
                 .gap_2()
                 .items_center()
-                .child(div().text_xs().text_color(muted(cx)).child(hint.into()))
+                .children(trailing)
                 .child(Icon::new(IconName::ChevronRight).xsmall().text_color(subtle(cx))),
         )
         .into_any_element()

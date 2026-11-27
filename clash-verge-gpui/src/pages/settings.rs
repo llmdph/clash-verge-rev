@@ -5,18 +5,19 @@ use crate::motion;
 use crate::style::*;
 use crate::widgets::{
     accent, card_bg, danger_color, hover_bg, info_color, ink, line, line_strong, modal_shell,
-    muted, page_frame, proto_badge, section_card_icon, segmented_tabs, setting_link, setting_row,
-    status_pill, subtle, success_color, warning_color, well_bg,
+    muted, page_frame, proto_badge, section_card_icon, segmented_tabs, setting_link_icon,
+    setting_row, setting_row_desc, status_pill, subtle, success_color, warning_color, well_bg,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    Keystroke, MouseButton, ParentElement, SharedString, Window, div, px, rgb,
+    Anchor, AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, Keystroke, MouseButton, ParentElement, SharedString, Window, div, px, rgb,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -806,12 +807,32 @@ impl VergeApp {
             .into_any_element()
     }
 
-    fn link_row(
+    fn link_row_icon(
         &self,
         cx: &Context<Self>,
         panel_id: &'static str,
+        icon: IconName,
+        icon_color: Hsla,
         label: impl Into<SharedString>,
         hint: impl Into<SharedString>,
+    ) -> AnyElement {
+        let hint_text: SharedString = hint.into();
+        let trailing = if hint_text.is_empty() {
+            None
+        } else {
+            Some(hint_chip(cx, hint_text))
+        };
+        self.link_row_custom(cx, panel_id, icon, icon_color, label, trailing)
+    }
+
+    fn link_row_custom(
+        &self,
+        cx: &Context<Self>,
+        panel_id: &'static str,
+        icon: IconName,
+        icon_color: Hsla,
+        label: impl Into<SharedString>,
+        trailing: Option<AnyElement>,
     ) -> AnyElement {
         div()
             .w_full()
@@ -823,7 +844,116 @@ impl VergeApp {
                     cx.notify();
                 }),
             )
-            .child(setting_link(cx, label, hint))
+            .child(setting_link_icon(cx, icon, icon_color, label, trailing))
+            .into_any_element()
+    }
+
+    fn select_text_dropdown(
+        &self,
+        cx: &Context<Self>,
+        id: &'static str,
+        key: &'static str,
+        current: &str,
+        min_w: f32,
+        items: &[(&'static str, &'static str, &'static str)],
+    ) -> AnyElement {
+        let current_label = items
+            .iter()
+            .find(|(_, _, val)| *val == current)
+            .or_else(|| items.first())
+            .map(|(zh, en, _)| self.say(zh, en).to_string())
+            .unwrap_or_else(|| current.to_string());
+        let app = cx.entity();
+        let options: Vec<(String, String, bool)> = items
+            .iter()
+            .map(|(zh, en, val)| (self.say(zh, en).to_string(), (*val).to_string(), *val == current))
+            .collect();
+        let key_owned = key.to_string();
+
+        Button::new(id)
+            .small()
+            .outline()
+            .dropdown_caret(true)
+            .min_w(px(min_w))
+            .label(current_label)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (label, value, checked) in &options {
+                    let app = app.clone();
+                    let key = key_owned.clone();
+                    let value = value.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(*checked)
+                            .on_click(move |_, _, cx| {
+                                app.update(cx, |this, cx| {
+                                    this.send(Cmd::PatchVergeText {
+                                        key: key.clone(),
+                                        value: value.clone(),
+                                    });
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    fn select_number_dropdown(
+        &self,
+        cx: &Context<Self>,
+        id: &'static str,
+        key: &'static str,
+        current: u64,
+        min_w: f32,
+        items: &[(&'static str, &'static str, i64)],
+    ) -> AnyElement {
+        let current_label = items
+            .iter()
+            .find(|(_, _, val)| *val == current as i64)
+            .map(|(zh, en, _)| self.say(zh, en).to_string())
+            .unwrap_or_else(|| {
+                if self.en() {
+                    format!("{current} min")
+                } else {
+                    format!("{current} 分钟")
+                }
+            });
+        let app = cx.entity();
+        let options: Vec<(String, i64, bool)> = items
+            .iter()
+            .map(|(zh, en, val)| (self.say(zh, en).to_string(), *val, *val == current as i64))
+            .collect();
+        let key_owned = key.to_string();
+
+        Button::new(id)
+            .small()
+            .outline()
+            .dropdown_caret(true)
+            .min_w(px(min_w))
+            .label(current_label)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (label, value, checked) in &options {
+                    let app = app.clone();
+                    let key = key_owned.clone();
+                    let value = *value;
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(*checked)
+                            .on_click(move |_, _, cx| {
+                                app.update(cx, |this, cx| {
+                                    this.send(Cmd::PatchVergeNumber {
+                                        key: key.clone(),
+                                        value,
+                                    });
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
             .into_any_element()
     }
 
@@ -909,6 +1039,62 @@ impl VergeApp {
         } else {
             (self.say("Sidecar 模式", "Sidecar Mode"), muted(cx))
         };
+        let app = cx.entity();
+        let service_actions: Vec<(String, IconName, Cmd)> = vec![
+            (
+                self.say("安装服务", "Install Service").to_string(),
+                IconName::Shield,
+                Cmd::InstallService,
+            ),
+            (
+                self.say("重新安装服务", "Reinstall Service").to_string(),
+                IconName::RefreshCw,
+                Cmd::ReinstallService,
+            ),
+            (
+                self.say("修复服务", "Repair Service").to_string(),
+                IconName::Wrench,
+                Cmd::RepairService,
+            ),
+            (
+                self.say("卸载服务", "Uninstall Service").to_string(),
+                IconName::Trash,
+                Cmd::UninstallService,
+            ),
+            (
+                self.say("本次改用 Sidecar", "Use Sidecar Mode").to_string(),
+                IconName::Terminal,
+                Cmd::ContinueSidecar,
+            ),
+        ];
+        let service_menu_btn = Button::new("service-manage-menu")
+            .loading(self.busy("service"))
+            .small()
+            .outline()
+            .dropdown_caret(true)
+            .label(if self.snap.service_running {
+                self.say("管理", "Manage")
+            } else {
+                self.say("选项", "Options")
+            })
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (idx, (label, icon, cmd)) in service_actions.iter().enumerate() {
+                    if idx == 4 {
+                        menu = menu.item(PopupMenuItem::separator());
+                    }
+                    let app = app.clone();
+                    let cmd = cmd.clone();
+                    menu = menu.item(PopupMenuItem::new(label.clone()).icon(*icon).on_click(
+                        move |_, _, cx| {
+                            app.update(cx, |this, cx| {
+                                this.request("service", cmd.clone());
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                menu
+            });
 
         let card = section_card_icon(
             cx,
@@ -916,10 +1102,13 @@ impl VergeApp {
             success_color(),
             self.say("系统设置", "System Settings"),
             v_flex()
-                .gap_1()
-                .pb(px(4.))
-                .child(setting_row(
+                .gap(px(2.))
+                .child(setting_row_desc(
                     self.say("虚拟网卡模式 (TUN)", "TUN Mode"),
+                    self.say(
+                        "接管系统所有流量，启用时通常无需再开启系统代理",
+                        "Takes over all system traffic; system proxy is usually unnecessary.",
+                    ),
                     h_flex()
                         .gap_2()
                         .items_center()
@@ -946,20 +1135,12 @@ impl VergeApp {
                         )),
                     cx,
                 ))
-                .child(
-                    div()
-                        .px(px(10.))
-                        .pb(px(4.))
-                        .text_xs()
-                        .text_color(muted(cx))
-                        .whitespace_normal()
-                        .child(self.say(
-                            "接管系统所有流量。启用时通常不需要再打开系统代理。",
-                            "Takes over all system traffic. System proxy is usually unnecessary when TUN is enabled.",
-                        )),
-                )
-                .child(setting_row(
+                .child(setting_row_desc(
                     self.say("系统代理", "System Proxy"),
+                    self.say(
+                        "自动修改操作系统代理设置，点击齿轮可调整绕过规则",
+                        "Modifies OS proxy settings automatically; click gear for bypass rules.",
+                    ),
                     h_flex()
                         .gap_2()
                         .items_center()
@@ -986,18 +1167,7 @@ impl VergeApp {
                         )),
                     cx,
                 ))
-                .child(
-                    div()
-                        .px(px(10.))
-                        .pb(px(4.))
-                        .text_xs()
-                        .text_color(muted(cx))
-                        .whitespace_normal()
-                        .child(self.say(
-                            "修改操作系统的代理设置。开启失败时，可以在系统设置里手动修改。",
-                            "Modifies operating system proxy settings automatically.",
-                        )),
-                )
+                .child(row_divider(cx))
                 .child(setting_row(
                     self.say("开机自启", "Launch at Login"),
                     self.hold(
@@ -1033,71 +1203,23 @@ impl VergeApp {
                             service_color,
                             self.snap.service_running,
                         ))
-                        .child(status_pill(service_label, service_color)),
+                        .child(status_pill(service_label, service_color))
+                        .when(!self.snap.service_running, |row| {
+                            row.child(
+                                Button::new("install-service-quick")
+                                    .loading(self.busy("service"))
+                                    .small()
+                                    .primary()
+                                    .label(self.say("安装服务", "Install"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request("service", Cmd::InstallService);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(service_menu_btn),
                     cx,
-                ))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .child(
-                            Button::new("install-service")
-                                .loading(self.busy("service"))
-                                .xsmall()
-                                .primary()
-                                .label(self.say("安装服务", "Install Service"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request("service", Cmd::InstallService);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("uninstall-service")
-                                .loading(self.busy("service"))
-                                .xsmall()
-                                .ghost()
-                                .label(self.say("卸载服务", "Uninstall"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request("service", Cmd::UninstallService);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("reinstall-service")
-                                .loading(self.busy("service"))
-                                .xsmall()
-                                .ghost()
-                                .label(self.say("重新安装", "Reinstall"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request("service", Cmd::ReinstallService);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("repair-service")
-                                .loading(self.busy("service"))
-                                .xsmall()
-                                .ghost()
-                                .label(self.say("修复服务", "Repair"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request("service", Cmd::RepairService);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("sidecar-service")
-                                .loading(self.busy("service"))
-                                .xsmall()
-                                .ghost()
-                                .label(self.say("使用 Sidecar", "Sidecar"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request("service", Cmd::ContinueSidecar);
-                                    cx.notify();
-                                })),
-                        ),
-                ),
+                )),
         );
 
         self.highlight_wrap("system", card, cx)
@@ -1105,14 +1227,46 @@ impl VergeApp {
 
     fn clash_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let verge = self.snap.verge.clone();
-        let log_idx = match verge.log_level.as_str() {
-            "debug" => 0,
-            "info" => 1,
-            "warning" => 2,
-            "error" => 3,
-            "silent" => 4,
-            _ => 1,
-        };
+        let log_levels: [(&str, &str); 5] = [
+            ("Debug", "debug"),
+            ("Info", "info"),
+            ("Warning", "warning"),
+            ("Error", "error"),
+            ("Silent", "silent"),
+        ];
+        let current_log_label = log_levels
+            .iter()
+            .find(|(_, val)| *val == verge.log_level.as_str())
+            .map(|(lbl, _)| *lbl)
+            .unwrap_or("Info");
+        let app = cx.entity();
+        let current_log_val = verge.log_level.clone();
+        let log_dropdown = Button::new("clash-log-level-menu")
+            .small()
+            .outline()
+            .dropdown_caret(true)
+            .loading(self.busy_prefix("log:"))
+            .min_w(px(116.))
+            .label(current_log_label)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (lbl, val) in log_levels {
+                    let app = app.clone();
+                    let checked = current_log_val == val;
+                    menu = menu.item(PopupMenuItem::new(lbl).checked(checked).on_click(
+                        move |_, _, cx| {
+                            app.update(cx, |this, cx| {
+                                this.request(
+                                    format!("log:{val}"),
+                                    Cmd::SetLogLevel(val.to_string()),
+                                );
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                menu
+            });
+
         let dns_on = self
             .snap
             .profiles
@@ -1148,8 +1302,7 @@ impl VergeApp {
             accent(cx),
             self.say("Clash 设置", "Clash Settings"),
             v_flex()
-                .gap_1()
-                .pb(px(4.))
+                .gap(px(2.))
                 .child(setting_row(
                     self.say("允许局域网连接", "Allow LAN"),
                     self.hold(
@@ -1164,8 +1317,12 @@ impl VergeApp {
                     ),
                     cx,
                 ))
-                .child(setting_row(
+                .child(setting_row_desc(
                     self.say("DNS 覆写", "DNS Override"),
+                    self.say(
+                        "按订阅独立保存，仅对当前激活订阅生效",
+                        "Saved separately per profile for the active subscription.",
+                    ),
                     h_flex()
                         .gap_2()
                         .items_center()
@@ -1209,18 +1366,6 @@ impl VergeApp {
                         )),
                     cx,
                 ))
-                .child(
-                    div()
-                        .px(px(10.))
-                        .pb(px(4.))
-                        .text_xs()
-                        .text_color(muted(cx))
-                        .whitespace_normal()
-                        .child(self.say(
-                            "DNS 覆写开关按订阅独立保存，仅对对应订阅生效。",
-                            "DNS override is saved separately for each profile.",
-                        )),
-                )
                 .child(setting_row(
                     "IPv6",
                     self.hold(
@@ -1255,78 +1400,49 @@ impl VergeApp {
                     ),
                     cx,
                 ))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(muted(cx))
-                                        .child(self.say("日志等级", "Log Level")),
-                                )
-                                .when(self.busy_prefix("log:"), |row| {
-                                    row.child(crate::widgets::spin())
-                                }),
-                        )
-                        .child(segmented_tabs(
-                            "clash-log-level",
-                            vec![
-                                "Debug".into(),
-                                "Info".into(),
-                                "Warn".into(),
-                                "Error".into(),
-                                "Silent".into(),
-                            ],
-                            log_idx,
-                            cx.listener(|this, idx: &usize, _, cx| {
-                                const LEVELS: [&str; 5] =
-                                    ["debug", "info", "warning", "error", "silent"];
-                                if let Some(&level) = LEVELS.get(*idx) {
-                                    this.request(
-                                        format!("log:{level}"),
-                                        Cmd::SetLogLevel(level.to_string()),
-                                    );
-                                    cx.notify();
-                                }
-                            }),
-                        )),
-                )
+                .child(setting_row(
+                    self.say("日志等级", "Log Level"),
+                    log_dropdown,
+                    cx,
+                ))
                 .child(row_divider(cx))
-                .child(self.link_row(
+                .child(self.link_row_icon(
                     cx,
                     "ports",
+                    IconName::Plug,
+                    accent(cx),
                     self.say("端口设置", "Port Config"),
                     format!(":{}", verge.mixed_port),
                 ))
-                .child(self.link_row(
+                .child(self.link_row_icon(
                     cx,
                     "controller",
+                    IconName::Server,
+                    rgb(0x0EA5E9).into(),
                     self.say("外部控制器", "External Controller"),
                     controller_hint,
                 ))
-                .child(self.link_row(
+                .child(self.link_row_icon(
                     cx,
                     "web",
+                    IconName::Globe,
+                    rgb(0x6366F1).into(),
                     self.say("网页界面", "Web UI"),
                     web_hint,
                 ))
-                .child(self.link_row(
+                .child(self.link_row_icon(
                     cx,
                     "core",
+                    IconName::Cpu,
+                    rgb(0x10B981).into(),
                     self.say("Clash 内核", "Clash Core"),
                     verge.clash_core.clone(),
                 ))
-                .child(self.link_row(
+                .child(self.link_row_icon(
                     cx,
                     "iface",
+                    IconName::EthernetPort,
+                    rgb(0xF59E0B).into(),
                     self.say("网络接口", "Network Interfaces"),
                     iface_hint,
                 ))
@@ -1334,8 +1450,8 @@ impl VergeApp {
                     self.say("更新地理数据", "Update Geo Data"),
                     Button::new("update-geo")
                         .loading(self.busy("geo"))
-                        .xsmall()
-                        .ghost()
+                        .small()
+                        .outline()
                         .icon(IconName::RefreshCw)
                         .label(self.say("更新", "Update"))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1344,9 +1460,11 @@ impl VergeApp {
                         })),
                     cx,
                 ))
-                .child(self.link_row(
+                .child(self.link_row_icon(
                     cx,
                     "tunnels",
+                    IconName::Cable,
+                    rgb(0xEC4899).into(),
                     self.say("流量隧道", "Tunnels"),
                     tunnels_hint,
                 )),
@@ -1368,6 +1486,21 @@ impl VergeApp {
         } else {
             verge.theme.primary_color.clone()
         };
+        let theme_swatch_color = parse_hex_color(&verge.theme.primary_color).unwrap_or_else(|| accent(cx));
+        let theme_trailing = Some(
+            h_flex()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .bg(well_bg(cx))
+                .border_1()
+                .border_color(line(cx))
+                .items_center()
+                .gap(px(6.))
+                .child(div().w(px(8.)).h(px(8.)).rounded(px(999.)).bg(theme_swatch_color))
+                .child(div().text_xs().text_color(muted(cx)).child(theme_hint))
+                .into_any_element(),
+        );
         let lite_hint = if verge.auto_lightweight {
             if self.en() {
                 format!("{} min", verge.lightweight_minutes)
@@ -1379,9 +1512,21 @@ impl VergeApp {
         };
         let hotkey_hint = if verge.hotkeys.is_empty() {
             self.say("未设置", "None").to_string()
+        } else if self.en() {
+            format!("{} set", verge.hotkeys.len())
         } else {
-            format!("{}", verge.hotkeys.len())
+            format!("{} 项", verge.hotkeys.len())
         };
+        let script_name = if verge.startup_script.trim().is_empty() {
+            self.say("未设置", "Not set").to_string()
+        } else {
+            std::path::Path::new(&verge.startup_script)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&verge.startup_script)
+                .to_string()
+        };
+        let has_script = !verge.startup_script.trim().is_empty();
 
         let card = section_card_icon(
             cx,
@@ -1389,8 +1534,7 @@ impl VergeApp {
             rgb(0x8B5CF6).into(),
             self.say("Verge 基础设置", "Verge Basic"),
             v_flex()
-                .gap_1()
-                .pb(px(4.))
+                .gap(px(2.))
                 .child(setting_row(
                     self.say("语言", "Language"),
                     segmented_tabs(
@@ -1427,125 +1571,102 @@ impl VergeApp {
                     ),
                     cx,
                 ))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .py(px(4.))
+                .child(row_divider(cx))
+                .child(setting_row(
+                    self.say("托盘点击事件", "Tray Click Event"),
+                    self.select_text_dropdown(
+                        cx,
+                        "verge-tray-event-select",
+                        "tray_event",
+                        &verge.tray_event,
+                        140.0,
+                        &[
+                            ("显示主窗口", "Main Window", "main_window"),
+                            ("显示托盘菜单", "Tray Menu", "tray_menu"),
+                            ("系统代理", "System Proxy", "system_proxy"),
+                            ("虚拟网卡", "TUN Mode", "tun_mode"),
+                            ("停用", "Disable", "disable"),
+                        ],
+                    ),
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("复制环境变量", "Copy Env Type"),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
                         .child(
-                            div()
-                                .px(px(10.))
-                                .text_xs()
-                                .font_medium()
-                                .text_color(muted(cx))
-                                .child(self.say("托盘点击事件", "Tray Click Event")),
+                            Button::new("copy-env")
+                                .small()
+                                .outline()
+                                .icon(IconName::Copy)
+                                .tooltip(self.say("复制环境变量到剪贴板", "Copy proxy env to clipboard"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let text = this.clash_env_text();
+                                    this.copy_text(cx, &text);
+                                })),
                         )
-                        .child(self.text_choices(
+                        .child(self.select_text_dropdown(
                             cx,
-                            "tray_event",
-                            &verge.tray_event,
-                            &[
-                                ("tray-main", "显示主窗口", "Main Window", "main_window"),
-                                ("tray-menu", "显示托盘菜单", "Tray Menu", "tray_menu"),
-                                ("tray-proxy", "系统代理", "System Proxy", "system_proxy"),
-                                ("tray-tun", "虚拟网卡", "TUN Mode", "tun_mode"),
-                                ("tray-none", "停用", "Disable", "disable"),
-                            ],
-                        )),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .py(px(4.))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .px(px(10.))
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(muted(cx))
-                                        .child(self.say("复制环境变量", "Copy Env Type")),
-                                )
-                                .child(
-                                    Button::new("copy-env")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Copy)
-                                        .label(self.say("复制", "Copy"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let text = this.clash_env_text();
-                                            this.copy_text(cx, &text);
-                                        })),
-                                ),
-                        )
-                        .child(self.text_choices(
-                            cx,
+                            "verge-env-type-select",
                             "env_type",
                             &verge.env_type,
+                            122.0,
                             &[
-                                ("env-bash", "bash", "bash", "bash"),
-                                ("env-cmd", "cmd", "cmd", "cmd"),
-                                ("env-ps", "powershell", "powershell", "powershell"),
-                                ("env-nu", "nushell", "nushell", "nushell"),
-                                ("env-fish", "fish", "fish", "fish"),
+                                ("PowerShell", "PowerShell", "powershell"),
+                                ("Bash", "Bash", "bash"),
+                                ("CMD", "CMD", "cmd"),
+                                ("Nushell", "Nushell", "nushell"),
+                                ("Fish", "Fish", "fish"),
                             ],
                         )),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .py(px(4.))
-                        .child(
-                            div()
-                                .px(px(10.))
-                                .text_xs()
-                                .font_medium()
-                                .text_color(muted(cx))
-                                .child(self.say("启动页", "Start Page")),
-                        )
-                        .child(self.text_choices(
-                            cx,
-                            "start_page",
-                            &verge.start_page,
-                            &[
-                                ("page-home", "首页", "Home", "/"),
-                                ("page-proxy", "代理", "Proxies", "/proxies"),
-                                ("page-profile", "订阅", "Profiles", "/profile"),
-                                ("page-conn", "连接", "Connections", "/connections"),
-                                ("page-rules", "规则", "Rules", "/rules"),
-                                ("page-logs", "日志", "Logs", "/logs"),
-                                ("page-test", "测试", "Tests", "/unlock"),
-                                ("page-set", "设置", "Settings", "/settings"),
-                            ],
-                        )),
-                )
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("启动页", "Start Page"),
+                    self.select_text_dropdown(
+                        cx,
+                        "verge-start-page-select",
+                        "start_page",
+                        &verge.start_page,
+                        140.0,
+                        &[
+                            ("首页", "Home", "/"),
+                            ("代理", "Proxies", "/proxies"),
+                            ("订阅", "Profiles", "/profile"),
+                            ("连接", "Connections", "/connections"),
+                            ("规则", "Rules", "/rules"),
+                            ("日志", "Logs", "/logs"),
+                            ("测试", "Tests", "/unlock"),
+                            ("设置", "Settings", "/settings"),
+                        ],
+                    ),
+                    cx,
+                ))
                 .child(setting_row(
                     self.say("启动脚本", "Startup Script"),
                     h_flex()
-                        .gap_1()
+                        .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .max_w(px(160.))
+                                .max_w(px(130.))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(well_bg(cx))
+                                .border_1()
+                                .border_color(line(cx))
                                 .text_xs()
                                 .text_ellipsis()
-                                .text_color(muted(cx))
-                                .child(if verge.startup_script.is_empty() {
-                                    self.say("未设置", "Not set").to_string()
-                                } else {
-                                    verge.startup_script.clone()
-                                }),
+                                .text_color(if has_script { ink(cx) } else { muted(cx) })
+                                .child(script_name),
                         )
                         .child(
                             Button::new("browse-script")
-                                .xsmall()
-                                .ghost()
+                                .small()
+                                .outline()
+                                .icon(IconName::FolderOpen)
                                 .label(self.say("浏览", "Browse"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(path) = crate::bridge::pick_file(
@@ -1559,50 +1680,62 @@ impl VergeApp {
                                     cx.notify();
                                 })),
                         )
-                        .child(
-                            Button::new("clear-script")
-                                .xsmall()
-                                .ghost()
-                                .disabled(verge.startup_script.is_empty())
-                                .label(self.say("清除", "Clear"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.send(Cmd::PatchVergeText {
-                                        key: "startup_script".into(),
-                                        value: String::new(),
-                                    });
-                                    cx.notify();
-                                })),
-                        ),
+                        .when(has_script, |row| {
+                            row.child(
+                                Button::new("clear-script")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::X)
+                                    .tooltip(self.say("清除启动脚本", "Clear startup script"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.send(Cmd::PatchVergeText {
+                                            key: "startup_script".into(),
+                                            value: String::new(),
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                     cx,
                 ))
                 .child(row_divider(cx))
-                .child(self.link_row(
+                .child(self.link_row_custom(
                     cx,
                     "theme",
+                    IconName::Palette,
+                    rgb(0x8B5CF6).into(),
                     self.say("主题定制", "Theme Customization"),
-                    theme_hint,
+                    theme_trailing,
                 ))
-                .child(self.link_row(
+                .child(self.link_row_icon(
                     cx,
                     "lite",
+                    IconName::Feather,
+                    rgb(0xF59E0B).into(),
                     self.say("轻量模式设置", "Lite Mode Settings"),
                     lite_hint,
                 ))
-                .child(self.link_row(
+                .child(self.link_row_icon(
                     cx,
                     "layout",
+                    IconName::LayoutGrid,
+                    accent(cx),
                     self.say("界面设置", "Layout Settings"),
                     "",
                 ))
-                .child(self.link_row(
+                .child(self.link_row_icon(
                     cx,
                     "misc",
+                    IconName::SlidersHorizontal,
+                    rgb(0x14B8A6).into(),
                     self.say("杂项设置", "Misc Settings"),
                     "",
                 ))
-                .child(self.link_row(
+                .child(self.link_row_icon(
                     cx,
                     "hotkey",
+                    IconName::Keyboard,
+                    rgb(0xEC4899).into(),
                     self.say("热键设置", "Hotkey Settings"),
                     hotkey_hint,
                 )),
@@ -1694,11 +1827,12 @@ impl VergeApp {
             rgb(0xF59E0B).into(),
             self.say("Verge 高级设置", "Verge Advanced"),
             v_flex()
-                .gap_1()
-                .pb(px(4.))
-                .child(self.link_row(
+                .gap(px(2.))
+                .child(self.link_row_icon(
                     cx,
                     "backup",
+                    IconName::DatabaseBackup,
+                    accent(cx),
                     self.say("备份与 WebDAV", "Backup & WebDAV"),
                     backup_hint,
                 ))
@@ -1712,10 +1846,12 @@ impl VergeApp {
                                 cx.notify();
                             }),
                         )
-                        .child(setting_link(
+                        .child(setting_link_icon(
                             cx,
+                            IconName::FileCode,
+                            rgb(0x8B5CF6).into(),
                             self.say("查看运行时配置", "View Runtime Config"),
-                            self.say("查看", "View"),
+                            Some(hint_chip(cx, self.say("查看", "View"))),
                         )),
                 )
                 .child(row_divider(cx))
@@ -1737,13 +1873,13 @@ impl VergeApp {
                 .child(setting_row(
                     self.say("检查更新", "Check Updates"),
                     h_flex()
-                        .gap_1()
+                        .gap_2()
                         .flex_wrap()
                         .child(
                             Button::new("check-update")
                                 .loading(self.busy("check-update"))
-                                .xsmall()
-                                .ghost()
+                                .small()
+                                .outline()
                                 .icon(IconName::RefreshCw)
                                 .label(self.say("检查", "Check"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1755,8 +1891,8 @@ impl VergeApp {
                             let url = self.update_url.clone();
                             row.child(
                                 Button::new("open-release")
-                                    .xsmall()
-                                    .ghost()
+                                    .small()
+                                    .outline()
                                     .icon(IconName::ExternalLink)
                                     .label(self.say("发布页", "Release"))
                                     .on_click(move |_, _, _| open_url(&url)),
@@ -1765,7 +1901,7 @@ impl VergeApp {
                         .when(!self.update_asset.is_empty(), |row| {
                             row.child(
                                 Button::new("download-update")
-                                    .xsmall()
+                                    .small()
                                     .primary()
                                     .loading(self.update_busy)
                                     .icon(IconName::Download)
@@ -1779,7 +1915,7 @@ impl VergeApp {
                         .when(self.update_busy, |row| {
                             row.child(
                                 Button::new("cancel-update")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .label(self.say("取消下载", "Cancel"))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1793,8 +1929,8 @@ impl VergeApp {
                 .child(setting_row(
                     self.say("开发者工具", "Developer Tools"),
                     Button::new("devtools")
-                        .xsmall()
-                        .ghost()
+                        .small()
+                        .outline()
                         .icon(IconName::Terminal)
                         .label(self.say("打开", "Open"))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1812,8 +1948,8 @@ impl VergeApp {
                         .items_center()
                         .child(
                             Button::new("lite-mode")
-                                .xsmall()
-                                .ghost()
+                                .small()
+                                .outline()
                                 .label(self.say("立即进入", "Enter Now"))
                                 .on_click(|_, _, _| crate::tray::enter_lightweight()),
                         )
@@ -1830,32 +1966,30 @@ impl VergeApp {
                         ),
                     cx,
                 ))
-                .child(
-                    div()
-                        .px(px(10.))
-                        .text_xs()
-                        .text_color(muted(cx))
-                        .child(self.say(
-                            "关闭窗口后延迟进入",
-                            "Auto-enter delay after window closes",
-                        )),
-                )
-                .child(self.number_choices(
+                .child(setting_row(
+                    self.say("关闭窗口后延迟", "Auto-Enter Delay"),
+                    self.select_number_dropdown(
+                        cx,
+                        "verge-lite-delay-select",
+                        "auto_light_weight_minutes",
+                        self.snap.verge.lightweight_minutes,
+                        116.0,
+                        &[
+                            ("5 分钟", "5 min", 5),
+                            ("10 分钟", "10 min", 10),
+                            ("15 分钟", "15 min", 15),
+                            ("30 分钟", "30 min", 30),
+                            ("60 分钟", "60 min", 60),
+                        ],
+                    ),
                     cx,
-                    "auto_light_weight_minutes",
-                    self.snap.verge.lightweight_minutes,
-                    &[
-                        ("lite-5", "5 分钟", "5 min", 5),
-                        ("lite-10", "10 分钟", "10 min", 10),
-                        ("lite-30", "30 分钟", "30 min", 30),
-                    ],
                 ))
                 .child(row_divider(cx))
                 .child(setting_row(
                     self.say("导出诊断信息", "Export Diagnostics"),
                     Button::new("diag")
-                        .xsmall()
-                        .ghost()
+                        .small()
+                        .outline()
                         .icon(IconName::Copy)
                         .label(self.say("导出", "Export"))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1876,10 +2010,10 @@ impl VergeApp {
                         .child(proto_badge(format!("v{APP_VERSION} / {core_version}"), cx))
                         .child(
                             Button::new("copy-version")
-                                .xsmall()
-                                .ghost()
+                                .small()
+                                .outline()
                                 .icon(IconName::Copy)
-                                .label(self.say("复制", "Copy"))
+                                .tooltip(self.say("复制版本号", "Copy version"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.copy_text(cx, APP_VERSION);
                                 })),
@@ -1890,7 +2024,7 @@ impl VergeApp {
                 .child(setting_row(
                     self.say("退出应用", "Quit App"),
                     Button::new("quit-app")
-                        .xsmall()
+                        .small()
                         .danger()
                         .icon(IconName::Power)
                         .label(self.say("退出", "Quit"))
@@ -1907,8 +2041,8 @@ impl VergeApp {
 
     fn dir_button(&self, id: &str, kind: DirKind, cx: &Context<Self>) -> AnyElement {
         Button::new(SharedString::from(id.to_string()))
-            .xsmall()
-            .ghost()
+            .small()
+            .outline()
             .icon(IconName::FolderOpen)
             .label(self.say("打开", "Open"))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -4771,9 +4905,23 @@ impl VergeApp {
 fn row_divider(cx: &App) -> AnyElement {
     div()
         .w_full()
-        .h(px(1.))
-        .my(px(4.))
-        .bg(line(cx).opacity(0.65))
+        .px(px(12.))
+        .py(px(4.))
+        .child(div().w_full().h(px(1.)).bg(line(cx).opacity(0.65)))
+        .into_any_element()
+}
+
+fn hint_chip(cx: &App, text: impl Into<SharedString>) -> AnyElement {
+    div()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(6.))
+        .bg(well_bg(cx))
+        .border_1()
+        .border_color(line(cx))
+        .text_xs()
+        .text_color(muted(cx))
+        .child(text.into())
         .into_any_element()
 }
 
