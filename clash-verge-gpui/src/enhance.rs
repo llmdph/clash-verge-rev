@@ -443,7 +443,7 @@ const TUN_KEYS: &[&str] = &[
 
 struct Owned {
     plane: Vec<(&'static str, Option<Value>)>,
-    tun: Vec<(String, Option<Value>)>,
+    tun: Vec<(String, Value)>,
     dns: Vec<(String, Value)>,
     hosts: Option<Value>,
 }
@@ -457,7 +457,11 @@ fn owned_fields(config: &Mapping, dns_lock: Option<&DnsLock>) -> Owned {
     let tun_keys = TUN_KEYS.to_vec();
     Owned {
         plane: CONTROL_KEYS.iter().map(|key| (*key, field(config, key))).collect(),
-        tun: tun_keys.into_iter().map(|key| (key.to_string(), tun_field(config, key))).collect(),
+        // Lock only TUN keys explicitly written by Settings so profile/merge fields stay intact.
+        tun: tun_keys
+            .into_iter()
+            .filter_map(|key| tun_field(config, key).map(|value| (key.to_string(), value)))
+            .collect(),
         dns: dns_lock
             .map(|lock| {
                 lock.dns
@@ -526,7 +530,7 @@ fn owned_diff(owned: &Owned, before: &Mapping, after: &Mapping) -> Vec<String> {
     for (key, expected) in &owned.tun {
         let left = tun_field(before, key);
         let right = tun_field(after, key);
-        if left != right && right.as_ref() != expected.as_ref() {
+        if left != right && right.as_ref() != Some(expected) {
             keys.push(format!("tun.{key}"));
         }
     }
@@ -572,15 +576,7 @@ fn restore_owned(mut config: Mapping, owned: &Owned) -> Mapping {
         .cloned()
         .unwrap_or_default();
     for (key, value) in &owned.tun {
-        let slot = Value::String(key.clone());
-        match value {
-            Some(value) => {
-                tun.insert(slot, value.clone());
-            }
-            None => {
-                tun.remove(&slot);
-            }
-        }
+        tun.insert(Value::String(key.clone()), value.clone());
     }
     if !tun.is_empty() {
         config.insert(Value::String("tun".into()), Value::Mapping(tun));

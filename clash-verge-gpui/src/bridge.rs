@@ -90,11 +90,14 @@ struct Backend {
     backup_tick: Instant,
     guard_tick: Instant,
     bootstrapped: bool,
+    os_proxy_synced: bool,
+    runtime_generated: bool,
     prefer_sidecar: bool,
     update_asset: String,
     update_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     service_session: Option<crate::elevate::ServiceSession>,
     live_cache: Option<LiveDump>,
+    rules_tick: Option<Instant>,
 }
 
 
@@ -176,7 +179,7 @@ async fn run(cmd_rx: std::sync::mpsc::Receiver<Work>, event_tx: std::sync::mpsc:
 impl Backend {
     fn new(hotkeys: tokio::sync::watch::Sender<Vec<String>>, tray: tokio::sync::watch::Sender<crate::tray::TraySnap>) -> Self {
         let direct = Client::builder().no_proxy().timeout(Duration::from_secs(12)).build().expect("http client");
-        Self { direct, store: Store::new(), controller: "127.0.0.1:9097".into(), secret: String::new(), seeded: false, core: None, core_since: None, core_attempt: None, core_note: String::new(), update_checked: false, logs_cleaned: false, pipe: String::new(), hotkeys, tray, hotkey_stamp: String::new(), profile_attempts: HashMap::new(), profile_tick: Instant::now(), backup_tick: Instant::now(), guard_tick: Instant::now(), bootstrapped: false, prefer_sidecar: false, update_asset: String::new(), update_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), service_session: None, live_cache: None }
+        Self { direct, store: Store::new(), controller: "127.0.0.1:9097".into(), secret: String::new(), seeded: false, core: None, core_since: None, core_attempt: None, core_note: String::new(), update_checked: false, logs_cleaned: false, pipe: String::new(), hotkeys, tray, hotkey_stamp: String::new(), profile_attempts: HashMap::new(), profile_tick: Instant::now(), backup_tick: Instant::now(), guard_tick: Instant::now(), bootstrapped: false, os_proxy_synced: false, runtime_generated: false, prefer_sidecar: false, update_asset: String::new(), update_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), service_session: None, live_cache: None, rules_tick: None }
     }
 
     fn sync_disk(&mut self) -> crate::store::DiskState {
@@ -238,6 +241,7 @@ impl Backend {
         }
         if !self.bootstrapped {
             self.bootstrapped = true;
+            seed_geo_assets(&self.store.home);
             let cached_unlocks = crate::store::load_unlock_cache();
             if !cached_unlocks.is_empty() {
                 let _ = tx.send(Event::Unlocks(cached_unlocks));
@@ -248,12 +252,8 @@ impl Backend {
             if disk.verge.silent_start && disk.verge.enable_tray_icon {
                 crate::tray::enter_lightweight();
             }
-            if disk.verge.system_proxy {
-                if let Err(error) = apply_os_proxy(&disk.verge) {
-                    let _ = tx.send(Event::Notice { ok: false, text: friendly(&error) });
-                }
-            } else {
-                let _ = apply_os_proxy(&disk.verge);
+            if !disk.verge.system_proxy && !original_app_running() {
+                reset_os_proxy_sync();
             }
         }
         self.roll_guard(&disk.verge);
@@ -289,39 +289,74 @@ impl Backend {
             }
         }
         if !applied {
-        if self.pipe.is_empty() {
-            // The installed app exposes the live core on a named pipe. Prefer that
-            // over spawning another process, which would fight over the same port.
-            if let Some(pipe) = discover_pipe(&self.secret).await {
-                self.pipe = pipe;
-            }
-        }
-        match self.pull_live(&disk.verge).await {
-            Ok(live) => {
-                    self.live_cache = Some(live.clone());
-                    apply_live(&mut snap, live, service_running && self.core.is_none());
-                }
-            Err(error) if core_unreachable(&error) => {
+            // Standalone GPUI owns the service session directly (just like Tauri) so staging,
+            // TUN config, node restoration, and clean exit stop work reliably. Only attach to
+            // an existing pipe without claiming ownership when the original Tauri app is open.
+            let should_claim_service = service_running
+                && !self.prefer_sidecar
+                && self.service_session.is_none()
+                && !original_app_running();
+            if should_claim_service {
                 self.pipe.clear();
-                match self.pull_live(&disk.verge).await {
-                    Ok(live) => {
-                    self.live_cache = Some(live.clone());
-                    apply_live(&mut snap, live, service_running && self.core.is_none());
-                }
-                    Err(error) if core_unreachable(&error) => {
-                        self.boot_core(&mut snap, &disk.verge, service_running).await;
-                    }
-                    Err(error) => {
-                        snap.core_ok = false;
-                        snap.core_message = friendly(&error);
+                self.boot_core(&mut snap, &disk.verge, service_running).await;
+            } else {
+                if self.pipe.is_empty() {
+                    if let Some(pipe) = discover_pipe(&self.secret).await {
+                        self.pipe = pipe;
                     }
                 }
-            }
-            Err(error) => {
-                snap.core_ok = false;
-                snap.core_message = friendly(&error);
+                if self.pipe.is_empty() && !self.tcp_controller_reachable().await {
+                    self.boot_core(&mut snap, &disk.verge, service_running).await;
+                } else {
+                    match self.pull_live(&disk.verge, false).await {
+                        Ok(live) => {
+                            self.live_cache = Some(live.clone());
+                            apply_live(&mut snap, live, service_running && self.core.is_none());
+                        }
+                        Err(error) if core_unreachable(&error) => {
+                            self.pipe.clear();
+                            if let Some(pipe) = discover_pipe(&self.secret).await {
+                                self.pipe = pipe;
+                            }
+                            if !self.pipe.is_empty() || self.tcp_controller_reachable().await {
+                                match self.pull_live(&disk.verge, false).await {
+                                    Ok(live) => {
+                                        self.live_cache = Some(live.clone());
+                                        apply_live(&mut snap, live, service_running && self.core.is_none());
+                                    }
+                                    Err(error) if core_unreachable(&error) => {
+                                        self.pipe.clear();
+                                        self.boot_core(&mut snap, &disk.verge, service_running).await;
+                                    }
+                                    Err(error) => {
+                                        snap.core_ok = false;
+                                        snap.core_message = friendly(&error);
+                                    }
+                                }
+                            } else {
+                                self.boot_core(&mut snap, &disk.verge, service_running).await;
+                            }
+                        }
+                        Err(error) => {
+                            snap.core_ok = false;
+                            snap.core_message = friendly(&error);
+                        }
+                    }
+                }
             }
         }
+        if snap.core_ok && !self.os_proxy_synced {
+            self.os_proxy_synced = true;
+            if disk.verge.system_proxy {
+                if let Err(error) = apply_os_proxy(&disk.verge) {
+                    let _ = tx.send(Event::Notice { ok: false, text: friendly(&error) });
+                } else {
+                    let (os_on, os_server, os_pac) = os_proxy_view();
+                    snap.os_proxy_on = os_on;
+                    snap.os_proxy_server = os_server;
+                    snap.os_proxy_pac = os_pac;
+                }
+            }
         }
         if snap.verge.auto_check_update && !self.update_checked {
             self.update_checked = true;
@@ -440,11 +475,29 @@ impl Backend {
         Some(live)
     }
 
-    async fn pull_live(&self, verge: &VergeView) -> Result<LiveDump> {
+    async fn tcp_controller_reachable(&self) -> bool {
+        let host = connect_controller(&self.controller);
+        if host.is_empty() {
+            return false;
+        }
+        tokio::time::timeout(Duration::from_millis(350), tokio::net::TcpStream::connect(&host))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    }
+
+    async fn pull_live(&mut self, verge: &VergeView, force_rules: bool) -> Result<LiveDump> {
         let version = self.get_json("/version").await.context("代理服务未运行")?;
         let configs = self.get_json("/configs").await.context("读取内核配置失败")?;
         let proxies = self.get_json("/proxies").await.unwrap_or_else(|_| json!({}));
-        let rules = self.get_json("/rules").await.unwrap_or_else(|_| json!({}));
+        let need_rules = force_rules
+            || self.live_cache.is_none()
+            || self.rules_tick.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+        let rules = if need_rules {
+            self.rules_tick = Some(Instant::now());
+            parse_rules(&self.get_json("/rules").await.unwrap_or_else(|_| json!({})))
+        } else {
+            self.live_cache.as_ref().map(|cache| cache.rules.clone()).unwrap_or_default()
+        };
         let connections = self.get_json("/connections").await.unwrap_or_else(|_| json!({}));
         let providers = self.get_json("/providers/proxies").await.unwrap_or_else(|_| json!({}));
         let rule_providers = self.get_json("/providers/rules").await.unwrap_or_else(|_| json!({}));
@@ -460,7 +513,7 @@ impl Backend {
             groups: parse_groups(&proxies, &mode),
             providers: parse_providers(&providers),
             rule_providers: parse_providers(&rule_providers),
-            rules: parse_rules(&rules),
+            rules,
             connections: parse_connections(&connections),
             upload_total: connections["uploadTotal"].as_u64().unwrap_or(0),
             download_total: connections["downloadTotal"].as_u64().unwrap_or(0),
@@ -497,15 +550,66 @@ impl Backend {
         names.iter().any(|name| map.contains_key(name))
     }
 
-    async fn reload_path(&self, path: &Path) -> Result<()> {
+    async fn reload_path(&mut self, path: &Path) -> Result<()> {
+        self.rules_tick = None;
+        if let Some(session) = self.service_session.as_ref() {
+            let verge = self.store.load().verge;
+            if let Some(core) = trusted_core_binary(&verge.clash_core).or_else(|| find_core_binary(&verge.clash_core)) {
+                let controller = normalize_controller(&verge.controller);
+                match crate::elevate::stage_runtime_bundle(
+                    &self.store.home,
+                    session,
+                    path,
+                    &core,
+                    verge.enable_external_controller,
+                    &controller,
+                    &verge.secret,
+                    verge.tun,
+                )
+                .await
+                {
+                    Ok(crate::elevate::StageOutcome::Staged(staged_path)) => {
+                        let (status, _) = self
+                            .call("PUT", "/configs?force=true", Some(json!({"path": staged_path})))
+                            .await
+                            .context("代理服务未运行")?;
+                        if (200..300).contains(&status) {
+                            return Ok(());
+                        }
+                    }
+                    Ok(crate::elevate::StageOutcome::RefusedBundle(reason)) => {
+                        anyhow::bail!("服务拒绝了运行配置: {reason}");
+                    }
+                    Ok(crate::elevate::StageOutcome::RestartRequired) | Err(_) => {}
+                }
+                let mut snap = Snapshot::default();
+                self.start_service_core_with_path(&mut snap, &verge, path).await;
+                if snap.core_ok {
+                    return Ok(());
+                }
+                anyhow::bail!("{}", snap.core_message);
+            }
+        }
+        let target = if self.core.is_some() {
+            let verge = self.store.load().verge;
+            self.store.launch_config(&verge, is_admin()).unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
         let (status, _) = self
-            .call("PUT", "/configs?force=true", Some(json!({"path": path.to_string_lossy()})))
+            .call("PUT", "/configs?force=true", Some(json!({"path": target.to_string_lossy()})))
             .await
             .context("代理服务未运行")?;
         if !(200..300).contains(&status) {
             anyhow::bail!("重载配置失败");
         }
         Ok(())
+    }
+
+    async fn restore_current_selected(&self) {
+        if let Some(uid) = self.store.current_uid() {
+            self.restore_selected(&uid).await;
+        }
     }
 
     fn proxied_client(&self) -> Result<Client> {
@@ -516,21 +620,68 @@ impl Backend {
             .build()
             .context("创建代理客户端失败")
     }
+
     async fn apply_tun(&mut self, on: bool) -> Result<Effect> {
-        let mut verge = self.store.load().verge;
-        verge.tun = on;
-        if !self.core_up().await {
-            self.revive(&verge).await?;
-        }
-        self.patch_live(json!({"tun": {"enable": on}})).await?;
-        if let Ok(configs) = self.get_json("/configs").await {
-            let enabled = configs["tun"]["enable"].as_bool().unwrap_or(false);
-            if enabled != on {
-                anyhow::bail!(if on { "虚拟网卡没有打开，当前内核没有权限创建网卡" } else { "虚拟网卡没有关闭" });
-            }
+        let previous = self.store.load().verge.tun;
+        let (_, service_running) = service_state();
+        if on && !service_running && !is_admin() && !original_app_running() {
+            anyhow::bail!("开启虚拟网卡需要安装并启动服务模式（或以管理员身份运行）");
         }
         self.store.patch_verge("enable_tun_mode", serde_yaml_ng::Value::Bool(on))?;
         self.store.set_tun(on)?;
+        let verge = self.store.load().verge;
+        if on && let Some(uid) = self.store.current_uid() {
+            let _ = self.store.write_runtime_from_profile(&uid, &verge);
+        }
+        let applied: Result<()> = async {
+            // If currently running in Sidecar without admin, hand over to Service Mode to bring up TUN.
+            if on && self.core.is_some() && !is_admin() && service_running && !original_app_running() {
+                self.prefer_sidecar = false;
+                if let Some(mut child) = self.core.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                self.pipe.clear();
+                self.core_attempt = None;
+                let mut snap = Snapshot::default();
+                self.start_service_core(&mut snap, &verge).await;
+                if !snap.core_ok {
+                    anyhow::bail!("{}", snap.core_message);
+                }
+            } else if !self.core_up().await {
+                self.revive(&verge).await?;
+            } else if on && self.store.runtime_path().is_file() {
+                let path = self.store.runtime_path();
+                if self.reload_path(&path).await.is_ok() {
+                    self.restore_current_selected().await;
+                } else {
+                    self.patch_live(json!({"tun": {"enable": true, "dns-hijack": ["any:53"]}, "dns": {"enable": true}}))
+                        .await?;
+                }
+            } else {
+                self.patch_live(json!({"tun": {"enable": on}})).await?;
+            }
+            if let Ok(configs) = self.get_json("/configs").await {
+                let enabled = configs["tun"]["enable"].as_bool().unwrap_or(false);
+                if enabled != on {
+                    anyhow::bail!(if on {
+                        "虚拟网卡没有打开，当前内核没有权限创建网卡（请安装并启动服务）"
+                    } else {
+                        "虚拟网卡没有关闭"
+                    });
+                }
+            }
+            if on && !self.tun_is_up().await {
+                anyhow::bail!("虚拟网卡已请求开启，但系统未检测到虚拟网卡适配器，请检查服务模式状态");
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = applied {
+            let _ = self.store.patch_verge("enable_tun_mode", serde_yaml_ng::Value::Bool(previous));
+            let _ = self.store.set_tun(previous);
+            return Err(error);
+        }
         Ok(Effect::notice(if on { "虚拟网卡模式已开启" } else { "虚拟网卡模式已关闭" }))
     }
 
@@ -563,6 +714,7 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
                 self.patch_live(json!({"mode": mode})).await?;
                 self.store.patch_file("config.yaml", "mode", serde_yaml_ng::Value::String(mode.clone()))?;
                 self.store.patch_file("clash-verge.yaml", "mode", serde_yaml_ng::Value::String(mode))?;
+                self.rules_tick = None;
                 Ok(Effect::notice("代理模式已切换"))
             }
             Cmd::SelectProxy { group, name } => {
@@ -699,6 +851,7 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
             Cmd::ReloadRuntime => {
                 let path = self.store.runtime_path();
                 self.reload_path(&path).await?;
+                self.restore_current_selected().await;
                 Ok(Effect::notice("配置已重载"))
             }
             Cmd::ViewProfile(uid) => {
@@ -722,6 +875,7 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
                             .map_err(|error| anyhow::anyhow!("订阅文件已保存，但生成运行配置失败: {}", friendly(&error)))?;
                         self.reload_path(&path).await
                             .map_err(|error| anyhow::anyhow!("订阅文件已保存，但内核重载失败: {}", friendly(&error)))?;
+                        self.restore_selected(&current).await;
                     }
                 }
                 let saved = self.join_notes(Some("订阅文件已保存".into())).unwrap_or_else(|| "订阅文件已保存".into());
@@ -856,19 +1010,29 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
             Cmd::SaveTun(detail) => {
                 let enabled = self.store.load().verge.tun;
                 self.store.save_tun(&detail)?;
-                let dns = split_csv(&detail.dns_hijack);
+                let mut dns = split_csv(&detail.dns_hijack);
+                if dns.is_empty() {
+                    dns.push("any:53".into());
+                }
                 let exclude = split_csv(&detail.route_exclude);
                 let mut tun_obj = serde_json::Map::new();
                 tun_obj.insert("enable".into(), json!(enabled));
-                tun_obj.insert("stack".into(), json!(detail.stack));
-                tun_obj.insert("device".into(), json!(detail.device));
+                let stack = if detail.stack.trim().is_empty() { "gvisor" } else { detail.stack.trim() };
+                tun_obj.insert("stack".into(), json!(stack));
+                if !detail.device.trim().is_empty() {
+                    tun_obj.insert("device".into(), json!(detail.device.trim()));
+                }
                 tun_obj.insert("auto-route".into(), json!(detail.auto_route));
-                tun_obj.insert("auto-redirect".into(), json!(detail.auto_redirect));
+                if cfg!(target_os = "linux") {
+                    tun_obj.insert("auto-redirect".into(), json!(detail.auto_route && detail.auto_redirect));
+                }
                 tun_obj.insert("auto-detect-interface".into(), json!(detail.auto_detect));
                 tun_obj.insert("strict-route".into(), json!(detail.strict_route));
-                tun_obj.insert("mtu".into(), json!(detail.mtu));
+                tun_obj.insert("mtu".into(), json!(detail.mtu.max(576)));
                 tun_obj.insert("dns-hijack".into(), json!(dns));
-                tun_obj.insert("route-exclude-address".into(), json!(exclude));
+                if !exclude.is_empty() {
+                    tun_obj.insert("route-exclude-address".into(), json!(exclude));
+                }
                 if !detail.dns_mode.trim().is_empty() {
                     tun_obj.insert("dns-mode".into(), json!(detail.dns_mode.trim()));
                 }
@@ -902,6 +1066,7 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
                 if path.is_file() {
                     self.reload_path(&path).await
                         .map_err(|error| anyhow::anyhow!("WebDAV 备份已恢复，但内核重载失败: {}", friendly(&error)))?;
+                    self.restore_current_selected().await;
                 }
                 Ok(Effect::notice("WebDAV 备份已恢复"))
             }
@@ -960,6 +1125,7 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
                 if path.is_file() {
                     self.reload_path(&path).await
                         .map_err(|error| anyhow::anyhow!("备份已恢复，但内核重载失败: {}", friendly(&error)))?;
+                    self.restore_current_selected().await;
                 }
                 Ok(Effect::notice("备份已恢复"))
             }
@@ -979,8 +1145,23 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
                 open_path(&path)?;
                 Ok(Effect::none())
             }
-            Cmd::InstallService => { run_service_tool(true)?; Ok(Effect::notice("已请求安装服务，请在系统提示中确认")) }
-            Cmd::UninstallService => { run_service_tool(false)?; Ok(Effect::notice("已请求卸载服务，请在系统提示中确认")) }
+            Cmd::InstallService => {
+                run_service_tool(true)?;
+                if let Some(mut child) = self.core.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                self.pipe.clear();
+                self.prefer_sidecar = false;
+                self.core_attempt = None;
+                Ok(Effect::notice("服务已安装，正在切换至服务模式"))
+            }
+            Cmd::UninstallService => {
+                self.stop_owned_core().await;
+                self.pipe.clear();
+                run_service_tool(false)?;
+                Ok(Effect::notice("已请求卸载服务，请在系统提示中确认"))
+            }
             Cmd::ApplyChain { nodes, group } => {
                 let clearing = nodes.is_empty();
                 let exit = nodes.last().cloned();
@@ -1009,6 +1190,7 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
                 let kind = if rules { "rules" } else { "proxies" };
                 let (status, _) = self.call("PUT", &format!("/providers/{kind}/{}", encode(&name)), None).await.context("更新集合失败")?;
                 if !(200..300).contains(&status) { anyhow::bail!("更新集合失败"); }
+                self.rules_tick = None;
                 Ok(Effect::notice(format!("{name} 更新成功")))
             }
             Cmd::SetRedir { port, enabled } => {
@@ -1103,13 +1285,32 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
             }
             Cmd::RepairService => {
                 run_service_tool(true)?;
-                Ok(Effect::notice("已请求修复服务，请在系统提示中确认"))
+                if let Some(mut child) = self.core.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                self.pipe.clear();
+                self.prefer_sidecar = false;
+                self.core_attempt = None;
+                Ok(Effect::notice("服务已修复，正在切换至服务模式"))
             }
             Cmd::ReinstallService => {
                 run_service_tool(true)?;
-                Ok(Effect::notice("已请求重新安装服务，请在系统提示中确认"))
+                if let Some(mut child) = self.core.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                self.pipe.clear();
+                self.prefer_sidecar = false;
+                self.core_attempt = None;
+                Ok(Effect::notice("服务已重新安装，正在切换至服务模式"))
             }
             Cmd::ContinueSidecar => {
+                if self.service_session.is_some() && !original_app_running() {
+                    self.stop_owned_core().await;
+                }
+                self.pipe.clear();
+                self.core_attempt = None;
                 self.prefer_sidecar = true;
                 Ok(Effect::notice("本次改为 Sidecar 运行"))
             }
@@ -1236,6 +1437,7 @@ async fn dispatch(&mut self, cmd: Cmd) -> Result<Effect> {
         self.core_since = None;
         self.core_attempt = None;
         self.core_note.clear();
+        self.rules_tick = None;
         Ok(())
     }
 
@@ -1357,6 +1559,7 @@ fn join_notes(&self, fallback: Option<String>) -> Option<String> {
         let verge = state.verge.clone();
         let path = self.store.write_runtime_from_profile(&uid, &verge)?;
         self.reload_path(&path).await?;
+        self.restore_selected(&uid).await;
         Ok(self.join_notes(None))
     }
 
@@ -1511,7 +1714,7 @@ fn join_notes(&self, fallback: Option<String>) -> Option<String> {
                 let _ = child.wait();
             }
             self.pipe.clear();
-            self.start_service_core(&mut snap, &verge).await;
+            self.start_service_core_with_path(&mut snap, &verge, &path).await;
             if snap.core_ok && self.core_has_node(&names).await {
                 self.restore_selected(uid).await;
                 return Ok(Effect::notice(ok_note));
@@ -1702,15 +1905,67 @@ async fn api_call(client: &Client, pipe: &str, controller: &str, secret: &str, m
 }
 
 async fn discover_pipe(secret: &str) -> Option<String> {
-    let pipes = mihomo_pipes();
-    for pipe in &pipes {
-        if let Ok((status, _)) = pipe_http(pipe, secret, "GET", "/version", None).await {
-            if (200..300).contains(&status) {
-                return Some(pipe.clone());
-            }
+    let mut candidates = Vec::new();
+    if let Ok(pipe) = crate::elevate::service_mihomo_pipe() {
+        candidates.push(pipe);
+    }
+    if let Ok(pipe) = crate::elevate::sidecar_mihomo_pipe()
+        && !candidates.contains(&pipe)
+    {
+        candidates.push(pipe);
+    }
+    for pipe in mihomo_pipes() {
+        if !candidates.contains(&pipe) {
+            candidates.push(pipe);
+        }
+    }
+    for pipe in &candidates {
+        if let Ok((status, _)) = pipe_http(pipe, secret, "GET", "/version", None).await
+            && (200..300).contains(&status)
+        {
+            return Some(pipe.clone());
         }
     }
     None
+}
+
+fn is_pipe_busy_os_error(code: Option<i32>) -> bool {
+    // Windows ERROR_PIPE_BUSY (231): pipe exists, all server instances are momentarily busy.
+    code == Some(231)
+}
+
+#[cfg(windows)]
+async fn open_pipe_async(pipe: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    const DELAYS_MS: [u64; 16] = [15, 25, 40, 60, 80, 100, 120, 150, 150, 150, 150, 150, 150, 150, 150, 150];
+    let mut attempt = 0;
+    loop {
+        match ClientOptions::new().open(pipe) {
+            Ok(client) => return Ok(client),
+            Err(error) if is_pipe_busy_os_error(error.raw_os_error()) && attempt < DELAYS_MS.len() => {
+                tokio::time::sleep(Duration::from_millis(DELAYS_MS[attempt])).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error).with_context(|| format!("无法连接内核 {pipe}")),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_pipe_blocking(pipe: &str) -> std::io::Result<std::fs::File> {
+    const DELAYS_MS: [u64; 15] = [20, 40, 60, 80, 100, 120, 150, 150, 150, 150, 150, 150, 150, 150, 150];
+    let mut attempt = 0;
+    loop {
+        match std::fs::OpenOptions::new().read(true).write(true).open(pipe) {
+            Ok(file) => return Ok(file),
+            Err(error) if is_pipe_busy_os_error(error.raw_os_error()) && attempt < DELAYS_MS.len() => {
+                std::thread::sleep(Duration::from_millis(DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn mihomo_pipes() -> Vec<String> {
@@ -1737,10 +1992,9 @@ async fn pipe_http(pipe: &str, secret: &str, method: &str, path: &str, body: Opt
     #[cfg(windows)]
     {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        use tokio::net::windows::named_pipe::ClientOptions;
-        let mut client = ClientOptions::new().open(pipe).with_context(|| format!("无法连接内核 {pipe}"))?;
+        let mut client = open_pipe_async(pipe).await?;
         let request = http_bytes(method, path, secret, body.as_deref());
-        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
             client.write_all(&request).await.context("写入内核请求失败")?;
             let mut buf = Vec::new();
             let mut tmp = [0u8; 8192];
@@ -2065,7 +2319,7 @@ fn stream_pipe_blocking(pipe: &str, secret: &str, path: &str, line_tx: tokio::sy
     #[cfg(windows)]
     {
         use std::io::{Read, Write};
-        let Ok(mut file) = std::fs::OpenOptions::new().read(true).write(true).open(pipe) else { return };
+        let Ok(mut file) = open_pipe_blocking(pipe) else { return };
         let request = http_bytes("GET", path, secret, None);
         if file.write_all(&request).is_err() {
             return;
@@ -2657,17 +2911,41 @@ fn mihomo_running(preferred: &str) -> bool {
     })
 }
 
+fn tun_adapter_matches(netsh_output: &str, device: &str) -> bool {
+    let mut names = vec!["meta".to_string(), "mihomo".to_string(), "wintun".to_string()];
+    let device = device.trim().to_ascii_lowercase();
+    if !device.is_empty() && !names.contains(&device) {
+        names.push(device);
+    }
+    for line in netsh_output.lines() {
+        let lower = line.to_ascii_lowercase();
+        let connected = lower.contains("connected") && !lower.contains("disconnected")
+            || (line.contains("已连接") && !line.contains("已断开"));
+        if !connected {
+            continue;
+        }
+        // Interface name is everything after the first three columns in `netsh interface show interface`.
+        let mut parts = lower.split_whitespace();
+        let Some(_) = parts.next() else { continue };
+        let Some(_) = parts.next() else { continue };
+        let Some(_) = parts.next() else { continue };
+        let iface = parts.collect::<Vec<_>>().join(" ");
+        if iface.is_empty() {
+            continue;
+        }
+        if names.iter().any(|name| iface == *name || iface.contains("wintun") || iface.contains("mihomo")) {
+            return true;
+        }
+    }
+    false
+}
+
 fn tun_adapter_present(device: &str) -> bool {
     let Ok(output) = command("netsh").args(["interface", "show", "interface"]).output() else {
         return false;
     };
-    let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-    let mut names = vec!["mihomo".to_string(), "wintun".to_string()];
-    let device = device.trim().to_ascii_lowercase();
-    if !device.is_empty() {
-        names.push(device);
-    }
-    names.iter().any(|name| text.contains(name))
+    let text = String::from_utf8_lossy(&output.stdout);
+    tun_adapter_matches(&text, device)
 }
 
 fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -2797,6 +3075,19 @@ fn install_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+fn seed_geo_assets(home: &Path) {
+    let _ = std::fs::create_dir_all(home);
+    for name in crate::elevate::GEO_ASSETS {
+        let dest = home.join(name);
+        if dest.is_file() {
+            continue;
+        }
+        if let Some(src) = find_tool(name) {
+            let _ = std::fs::copy(src, dest);
+        }
+    }
 }
 
 fn find_tool(name: &str) -> Option<std::path::PathBuf> {
@@ -3350,29 +3641,59 @@ fn run_service_tool(install: bool) -> Result<()> {
     let name = if install { "clash-verge-service-install.exe" } else { "clash-verge-service-uninstall.exe" };
     let tool = find_tool(name).context("没有找到服务安装程序")?;
     if !install {
+        #[cfg(windows)]
+        {
+            if !is_admin() {
+                use std::os::windows::ffi::OsStrExt as _;
+                let file: Vec<u16> = tool.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                let op: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+                #[link(name = "shell32")]
+                unsafe extern "system" {
+                    fn ShellExecuteW(
+                        hwnd: *mut core::ffi::c_void,
+                        operation: *const u16,
+                        file: *const u16,
+                        params: *const u16,
+                        dir: *const u16,
+                        show: i32,
+                    ) -> isize;
+                }
+                let code = unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        op.as_ptr(),
+                        file.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    )
+                };
+                if code <= 32 {
+                    anyhow::bail!("无法启动服务卸载程序");
+                }
+                return Ok(());
+            }
+        }
         command(&tool).spawn().context("无法启动服务程序")?;
         return Ok(());
     }
-    let core = find_core_binary("verge-mihomo").context("没有找到可用的内核")?;
-    let core_name = core.file_name().and_then(|item| item.to_str()).unwrap_or("verge-mihomo.exe");
-    let output = command(&tool)
-        .arg("--prepare-install")
-        .arg("--prompt")
-        .arg("安装 Clash Verge 服务")
-        .arg("--core")
-        .arg(core_name)
-        .arg(&core)
-        .output()
-        .context("无法启动服务程序")?;
-    if output.status.success() {
-        return Ok(());
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let mut cores = Vec::new();
+    for base in ["verge-mihomo", "verge-mihomo-alpha"] {
+        let filename = format!("{base}{}", std::env::consts::EXE_SUFFIX);
+        let sibling = exe_dir.as_ref().map(|d| d.join(&filename)).filter(|p| p.is_file());
+        let found = sibling.or_else(|| find_core_binary(base));
+        if let Some(path) = found {
+            cores.push(clash_verge_service_ipc::management::CoreSource {
+                name: filename,
+                path,
+            });
+        }
     }
-    let detail = String::from_utf8_lossy(&output.stderr);
-    let detail = detail.trim();
-    if detail.is_empty() {
-        anyhow::bail!("服务安装失败");
+    if cores.is_empty() {
+        anyhow::bail!("没有找到可用的内核");
     }
-    anyhow::bail!("{detail}");
+    crate::elevate::install_service_cores(&tool, &cores)
 }
 
 fn apply_live(snap: &mut Snapshot, live: LiveDump, service_running: bool) {
@@ -3395,13 +3716,43 @@ fn apply_live(snap: &mut Snapshot, live: LiveDump, service_running: bool) {
 }
 
 impl Backend {
-    async fn boot_core(&mut self, snap: &mut Snapshot, verge: &VergeView, service_running: bool) {
-        if let Ok(live) = self.pull_live(verge).await {
-            apply_live(snap, live, service_running && self.core.is_none());
-            if verge.system_proxy {
-                let _ = apply_os_proxy(verge);
+    fn ensure_runtime_ready(&mut self, verge: &VergeView) -> Result<PathBuf> {
+        let runtime_path = self.store.runtime_path();
+        if (!self.runtime_generated || !runtime_path.is_file())
+            && let Some(uid) = self.store.current_uid()
+        {
+            match self.store.write_runtime_from_profile(&uid, verge) {
+                Ok(path) => {
+                    self.runtime_generated = true;
+                    return Ok(path);
+                }
+                Err(error) if !runtime_path.is_file() => return Err(error),
+                Err(_) => {}
             }
-            return;
+        }
+        if runtime_path.is_file() {
+            self.runtime_generated = true;
+            Ok(runtime_path)
+        } else {
+            anyhow::bail!("还没有可用的运行配置，请先导入并激活订阅")
+        }
+    }
+
+    async fn boot_core(&mut self, snap: &mut Snapshot, verge: &VergeView, service_running: bool) {
+        let must_claim_service = service_running
+            && !self.prefer_sidecar
+            && self.service_session.is_none()
+            && !original_app_running();
+        if !must_claim_service && (!self.pipe.is_empty() || self.tcp_controller_reachable().await) {
+            if let Ok(live) = self.pull_live(verge, false).await {
+                self.live_cache = Some(live.clone());
+                apply_live(snap, live, service_running && self.core.is_none());
+                if verge.system_proxy {
+                    let _ = apply_os_proxy(verge);
+                }
+                self.os_proxy_synced = true;
+                return;
+            }
         }
         // The installed app stops the service core on exit. Do not replace that core while it is still open.
         if original_app_running() {
@@ -3410,6 +3761,14 @@ impl Backend {
             return;
         }
         if service_running && !self.prefer_sidecar {
+            if let Some(at) = self.core_attempt
+                && at.elapsed() < Duration::from_secs(8)
+                && !self.core_note.is_empty()
+            {
+                snap.core_ok = false;
+                snap.core_message = self.core_note.clone();
+                return;
+            }
             if let Some(mut child) = self.core.take() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -3424,19 +3783,25 @@ impl Backend {
         }
         match self.ensure_core(verge) {
             Ensure::Spawned => {
-                tokio::time::sleep(Duration::from_millis(800)).await;
-                match self.pull_live(verge).await {
-                    Ok(live) => {
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if let Ok(live) = self.pull_live(verge, true).await {
+                        self.restore_current_selected().await;
+                        let live = self.pull_live(verge, false).await.unwrap_or(live);
+                        self.live_cache = Some(live.clone());
                         apply_live(snap, live, false);
+                        if !is_admin() && verge.tun && !verge.system_proxy {
+                            snap.core_message = "用户模式（未启动服务，无法开启 TUN）".into();
+                        }
                         if verge.system_proxy {
                             let _ = apply_os_proxy(verge);
                         }
-                    }
-                    Err(_) => {
-                        snap.core_ok = false;
-                        snap.core_message = "正在启动".into();
+                        self.os_proxy_synced = true;
+                        return;
                     }
                 }
+                snap.core_ok = false;
+                snap.core_message = "正在启动".into();
             }
             Ensure::Pending(message) => {
                 snap.core_ok = false;
@@ -3446,13 +3811,29 @@ impl Backend {
     }
 
     async fn start_service_core(&mut self, snap: &mut Snapshot, verge: &VergeView) {
+        let runtime_path = match self.ensure_runtime_ready(verge) {
+            Ok(path) => path,
+            Err(error) => {
+                self.core_attempt = Some(Instant::now());
+                self.core_note = error.to_string();
+                snap.core_ok = false;
+                snap.core_message = self.core_note.clone();
+                return;
+            }
+        };
+        self.start_service_core_with_path(snap, verge, &runtime_path).await;
+    }
+
+    async fn start_service_core_with_path(&mut self, snap: &mut Snapshot, verge: &VergeView, runtime_path: &Path) {
         let Some(core) = trusted_core_binary(&verge.clash_core).or_else(|| find_core_binary(&verge.clash_core)) else {
+            self.core_attempt = Some(Instant::now());
+            self.core_note = "没有找到可用的内核".into();
             snap.core_ok = false;
-            snap.core_message = "没有找到可用的内核".into();
+            snap.core_message = self.core_note.clone();
             return;
         };
         let controller = normalize_controller(&verge.controller);
-        let started = match self.ask_service_core(&core, verge, &controller).await {
+        let started = match self.ask_service_core(runtime_path, &core, verge, &controller).await {
             Ok(session) => Some(session),
             Err(error) if core_busy(&error) && !original_app_running() => {
                 let mut images: Vec<String> = vec!["verge-mihomo.exe".into(), "verge-mihomo-alpha.exe".into()];
@@ -3465,45 +3846,79 @@ impl Backend {
                     let _ = command("taskkill").args(["/F", "/IM", image.as_str()]).output();
                 }
                 tokio::time::sleep(Duration::from_millis(400)).await;
-                match self.ask_service_core(&core, verge, &controller).await {
+                match self.ask_service_core(runtime_path, &core, verge, &controller).await {
                     Ok(session) => Some(session),
                     Err(error) => {
+                        self.core_attempt = Some(Instant::now());
+                        self.core_note = error.to_string();
                         snap.core_ok = false;
-                        snap.core_message = error.to_string();
+                        snap.core_message = self.core_note.clone();
                         return;
                     }
                 }
             }
             Err(error) => {
+                self.core_attempt = Some(Instant::now());
+                self.core_note = error.to_string();
                 snap.core_ok = false;
-                snap.core_message = error.to_string();
+                snap.core_message = self.core_note.clone();
                 return;
             }
         };
         self.service_session = started;
-        self.pipe.clear();
-        for _ in 0..25 {
-            if let Ok(live) = self.pull_live(verge).await {
+        self.core_attempt = None;
+        self.core_note.clear();
+        // Connect straight to the deterministic owner pipe that clash-verge-service binds via `-ext-ctl-pipe`.
+        self.pipe = crate::elevate::service_mihomo_pipe().unwrap_or_default();
+        for _ in 0..30 {
+            if self.pipe.is_empty()
+                && let Some(pipe) = discover_pipe(&self.secret).await
+            {
+                self.pipe = pipe;
+            }
+            if let Ok(live) = self.pull_live(verge, true).await {
+                self.restore_current_selected().await;
+                let live = self.pull_live(verge, false).await.unwrap_or(live);
+                self.live_cache = Some(live.clone());
                 apply_live(snap, live, true);
                 if verge.tun && !self.tun_is_up().await {
                     let _ = self.patch_live(json!({"tun": {"enable": true}})).await;
-                    if let Ok(live) = self.pull_live(verge).await {
+                    if let Ok(live) = self.pull_live(verge, false).await {
+                        self.live_cache = Some(live.clone());
                         apply_live(snap, live, true);
                     }
                 }
                 if verge.system_proxy {
                     let _ = apply_os_proxy(verge);
                 }
+                self.os_proxy_synced = true;
                 return;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        self.core_attempt = Some(Instant::now());
+        self.core_note = "服务没有把内核拉起来".into();
         snap.core_ok = false;
-        snap.core_message = "服务没有把内核拉起来".into();
+        snap.core_message = self.core_note.clone();
     }
 
-    async fn ask_service_core(&self, core: &Path, verge: &VergeView, controller: &str) -> Result<crate::elevate::ServiceSession> {
-        crate::elevate::start_privileged_core(&self.store.home, core, controller, &verge.secret, verge.tun).await
+    async fn ask_service_core(
+        &self,
+        config_path: &Path,
+        core: &Path,
+        verge: &VergeView,
+        controller: &str,
+    ) -> Result<crate::elevate::ServiceSession> {
+        crate::elevate::start_privileged_core(
+            &self.store.home,
+            config_path,
+            core,
+            verge.enable_external_controller,
+            controller,
+            &verge.secret,
+            verge.tun,
+        )
+        .await
     }
 
     async fn stop_owned_core(&mut self) {
@@ -3530,7 +3945,7 @@ impl Backend {
     }
 
     fn ensure_core(&mut self, verge: &VergeView) -> Ensure {
-        if !controller_is_local(&self.controller) {
+        if verge.enable_external_controller && !controller_is_local(&self.controller) {
             return Ensure::Pending("代理服务未运行".into());
         }
         if let Some(child) = self.core.as_mut() {
@@ -3559,15 +3974,30 @@ impl Backend {
             self.core_note = "没有找到可用的内核".into();
             return Ensure::Pending(self.core_note.clone());
         };
-        let config = match self.store.launch_config(verge) {
+        if let Err(_) = self.ensure_runtime_ready(verge) {
+            self.core_note = "还没有可用的配置".into();
+            return Ensure::Pending(self.core_note.clone());
+        }
+        let config = match self.store.launch_config(verge, is_admin()) {
             Ok(path) => path,
             Err(_) => {
                 self.core_note = "还没有可用的配置".into();
                 return Ensure::Pending(self.core_note.clone());
             }
         };
-        match spawn_core(&bin, &self.store.home, &config) {
+        let sidecar_pipe = crate::elevate::sidecar_mihomo_pipe().ok();
+        let pipe_sddl = crate::elevate::current_user_pipe_sddl().ok();
+        match spawn_core(
+            &bin,
+            &self.store.home,
+            &config,
+            sidecar_pipe.as_deref(),
+            pipe_sddl.as_deref(),
+        ) {
             Ok(child) => {
+                if let Some(pipe) = sidecar_pipe {
+                    self.pipe = pipe;
+                }
                 self.core = Some(child);
                 self.core_since = Some(Instant::now());
                 self.core_note = "正在启动".into();
@@ -3773,12 +4203,29 @@ fn assign_core_to_job(child: &Child) {
     }
 }
 
-fn spawn_core(bin: &Path, home: &Path, config: &Path) -> std::io::Result<Child> {
-    let child = command(bin)
-        .arg("-d")
-        .arg(home)
-        .arg("-f")
-        .arg(config)
+fn spawn_core(
+    bin: &Path,
+    home: &Path,
+    config: &Path,
+    pipe: Option<&str>,
+    pipe_sddl: Option<&str>,
+) -> std::io::Result<Child> {
+    let mut cmd = command(bin);
+    cmd.arg("-d").arg(home).arg("-f").arg(config);
+    #[cfg(windows)]
+    if let Some(pipe) = pipe
+        && !pipe.is_empty()
+    {
+        cmd.arg("-ext-ctl-pipe").arg(pipe);
+        if let Some(sddl) = pipe_sddl
+            && !sddl.is_empty()
+        {
+            cmd.env("LISTEN_NAMEDPIPE_SDDL", sddl);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (pipe, pipe_sddl);
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -4176,4 +4623,34 @@ pub(crate) fn valid_test_url(url: &str) -> bool {
         host.split(':').next().unwrap_or("")
     };
     !host.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_pipe_busy_os_error, tun_adapter_matches};
+
+    #[test]
+    fn recognizes_pipe_busy_error_code() {
+        assert!(is_pipe_busy_os_error(Some(231)));
+        assert!(!is_pipe_busy_os_error(Some(2)));
+        assert!(!is_pipe_busy_os_error(None));
+    }
+
+    #[test]
+    fn matches_connected_meta_and_custom_tun_adapters() {
+        let output = "\nAdmin State    State          Type             Interface Name\n\
+            -------------------------------------------------------------------------\n\
+            Enabled        Connected      Dedicated        以太网\n\
+            Enabled        Disconnected   Dedicated        Mihomo\n\
+            Enabled        Connected      Dedicated        Meta\n";
+        assert!(tun_adapter_matches(output, ""));
+        assert!(tun_adapter_matches(output, "Mihomo"));
+
+        let disconnected_only = "\nEnabled        Disconnected   Dedicated        Meta\n";
+        assert!(!tun_adapter_matches(disconnected_only, ""));
+
+        let custom_zh = "\n已启用        已连接      专用        ClashTun\n";
+        assert!(tun_adapter_matches(custom_zh, "ClashTun"));
+        assert!(!tun_adapter_matches(custom_zh, ""));
+    }
 }

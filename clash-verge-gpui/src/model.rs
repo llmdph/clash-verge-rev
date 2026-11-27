@@ -736,7 +736,7 @@ impl Default for TunView {
     fn default() -> Self {
         Self {
             stack: "gvisor".into(),
-            device: "Mihomo".into(),
+            device: String::new(),
             auto_route: true,
             auto_redirect: false,
             auto_detect: true,
@@ -744,7 +744,7 @@ impl Default for TunView {
             dns_hijack: "any:53".into(),
             dns_mode: String::new(),
             route_exclude: String::new(),
-            mtu: 1500,
+            mtu: 9000,
         }
     }
 }

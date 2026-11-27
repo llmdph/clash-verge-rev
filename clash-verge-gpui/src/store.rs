@@ -96,6 +96,10 @@ impl Store {
                 Some(root) => root,
                 None => continue,
             };
+            let ipv6 = root
+                .get(Value::String("ipv6".into()))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let tun = root
                 .entry(Value::String("tun".into()))
                 .or_insert_with(|| Value::Mapping(Mapping::new()));
@@ -105,13 +109,32 @@ impl Store {
             if let Some(map) = tun.as_mapping_mut() {
                 map.insert(Value::String("enable".into()), Value::Bool(on));
                 if on {
-                    map.entry(Value::String("stack".into()))
-                        .or_insert_with(|| Value::String("gvisor".into()));
+                    if map
+                        .get(Value::String("stack".into()))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    {
+                        map.insert(Value::String("stack".into()), Value::String("gvisor".into()));
+                    }
                     map.entry(Value::String("auto-route".into()))
                         .or_insert_with(|| Value::Bool(true));
-                    map.entry(Value::String("dns-hijack".into()))
-                        .or_insert_with(|| Value::Sequence(vec![Value::String("any:53".into())]));
+                    map.entry(Value::String("auto-detect-interface".into()))
+                        .or_insert_with(|| Value::Bool(true));
+                    let hijack_empty = match map.get(Value::String("dns-hijack".into())) {
+                        Some(Value::Sequence(items)) => items.is_empty(),
+                        _ => true,
+                    };
+                    if hijack_empty {
+                        map.insert(
+                            Value::String("dns-hijack".into()),
+                            Value::Sequence(vec![Value::String("any:53".into())]),
+                        );
+                    }
                 }
+            }
+            if on && name == "clash-verge.yaml" {
+                tune_dns_for_tun(root, ipv6);
             }
             write_yaml(&path, &doc)?;
         }
@@ -152,7 +175,14 @@ impl Store {
         } else {
             self.patch_file("config.yaml", "secret", Value::String(secret.into()))?;
         }
-        let runtime = if enabled { address.to_string() } else { loopback_controller(address) };
+        let runtime = if enabled {
+            if address.is_empty() { "127.0.0.1:9097".into() } else { address.to_string() }
+        } else if cfg!(windows) {
+            String::new()
+        } else {
+            loopback_controller(address)
+        };
+        self.remove_key("clash-verge.yaml", "external-controller-pipe")?;
         self.patch_file("clash-verge.yaml", "external-controller", Value::String(runtime))?;
         if secret.is_empty() {
             self.remove_key("clash-verge.yaml", "secret")?;
@@ -377,7 +407,7 @@ impl Store {
         self.home.join("clash-verge.yaml")
     }
 
-    pub fn launch_config(&self, verge: &VergeView) -> Result<PathBuf> {
+    pub fn launch_config(&self, verge: &VergeView, allow_tun: bool) -> Result<PathBuf> {
         let runtime = self.runtime_path();
         if !runtime.is_file() {
             let uid = self
@@ -394,21 +424,52 @@ impl Store {
         if root.is_empty() {
             anyhow::bail!("runtime config is empty");
         }
-        let controller = verge.controller.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
-        let controller = if controller.is_empty() { "127.0.0.1:9097" } else { controller };
-        root.insert(Value::String("external-controller".into()), Value::String(controller.into()));
+        root.remove(&Value::String("external-controller-pipe".into()));
+        let controller_value = if verge.enable_external_controller {
+            let controller = verge
+                .controller
+                .trim()
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
+            if controller.is_empty() { "127.0.0.1:9097".into() } else { controller.to_string() }
+        } else if cfg!(windows) {
+            // Sidecar receives `-ext-ctl-pipe` on the command line so TCP stays closed when disabled.
+            String::new()
+        } else {
+            loopback_controller(&verge.controller)
+        };
+        root.insert(
+            Value::String("external-controller".into()),
+            Value::String(controller_value),
+        );
         if verge.secret.is_empty() {
             root.remove(&Value::String("secret".into()));
         } else {
             root.insert(Value::String("secret".into()), Value::String(verge.secret.clone()));
         }
-        // This process is not the privileged service, so the virtual NIC stays off.
+        let enable_tun = allow_tun && verge.tun;
         let tun = root.entry(Value::String("tun".into())).or_insert_with(|| Value::Mapping(Mapping::new()));
         if tun.as_mapping().is_none() {
             *tun = Value::Mapping(Mapping::new());
         }
         if let Some(map) = tun.as_mapping_mut() {
-            map.insert(Value::String("enable".into()), Value::Bool(false));
+            map.insert(Value::String("enable".into()), Value::Bool(enable_tun));
+            if enable_tun {
+                let hijack_empty = match map.get(Value::String("dns-hijack".into())) {
+                    Some(Value::Sequence(items)) => items.is_empty(),
+                    _ => true,
+                };
+                if hijack_empty {
+                    map.insert(
+                        Value::String("dns-hijack".into()),
+                        Value::Sequence(vec![Value::String("any:53".into())]),
+                    );
+                }
+            }
+        }
+        if enable_tun {
+            tune_dns_for_tun(root, verge.ipv6);
         }
         let path = self.home.join("clash-verge.launch.yaml");
         write_yaml(&path, &doc)?;
@@ -1029,7 +1090,7 @@ impl Store {
             }
             if let Some(map) = tun.as_mapping_mut() {
                 let enabled = map.get(Value::String("enable".into())).and_then(Value::as_bool).unwrap_or(false);
-                write_tun(map, enabled, detail);
+                write_tun(map, enabled, detail, true);
             }
             write_yaml(&path, &doc)?;
         }
@@ -1081,6 +1142,7 @@ impl Store {
         root.insert(Value::String("allow-lan".into()), Value::Bool(verge.allow_lan));
         root.insert(Value::String("mode".into()), Value::String(verge.mode.clone()));
         root.insert(Value::String("ipv6".into()), Value::Bool(verge.ipv6));
+        root.insert(Value::String("unified-delay".into()), Value::Bool(verge.unified_delay));
         root.insert(Value::String("log-level".into()), Value::String(verge.log_level.clone()));
         if verge.socks_enabled {
             root.insert(Value::String("socks-port".into()), Value::from(verge.socks_port as i64));
@@ -1094,22 +1156,20 @@ impl Store {
         }
         apply_optional_port(root, "redir-port", verge.redir_enabled, verge.redir_port, cfg!(not(windows)));
         apply_optional_port(root, "tproxy-port", verge.tproxy_enabled, verge.tproxy_port, cfg!(target_os = "linux"));
+        root.remove(&Value::String("external-controller-pipe".into()));
         if verge.enable_external_controller {
             let controller = verge.controller.trim();
             let controller = if controller.is_empty() { "127.0.0.1:9097" } else { controller };
             root.insert(Value::String("external-controller".into()), Value::String(controller.into()));
-            if verge.secret.is_empty() {
-                root.remove(&Value::String("secret".into()));
-            } else {
-                root.insert(Value::String("secret".into()), Value::String(verge.secret.clone()));
-            }
+        } else if cfg!(windows) {
+            root.insert(Value::String("external-controller".into()), Value::String(String::new()));
         } else {
             root.insert(Value::String("external-controller".into()), Value::String(loopback_controller(&verge.controller)));
-            if verge.secret.is_empty() {
-                root.remove(&Value::String("secret".into()));
-            } else {
-                root.insert(Value::String("secret".into()), Value::String(verge.secret.clone()));
-            }
+        }
+        if verge.secret.is_empty() {
+            root.remove(&Value::String("secret".into()));
+        } else {
+            root.insert(Value::String("secret".into()), Value::String(verge.secret.clone()));
         }
         if verge.cors_set {
             root.insert(Value::String("external-controller-cors".into()), cors_value(verge.cors_private, &verge.cors_origins));
@@ -1119,7 +1179,7 @@ impl Store {
             *tun = Value::Mapping(Mapping::new());
         }
         if let Some(map) = tun.as_mapping_mut() {
-            write_tun(map, verge.tun, &verge.tun_detail);
+            write_tun(map, verge.tun, &verge.tun_detail, false);
         }
         if verge.tun {
             tune_dns_for_tun(root, verge.ipv6);
@@ -1127,7 +1187,11 @@ impl Store {
         if apply_dns {
             merge_dns_config(root, &verge.dns_text);
         }
-        root.insert(Value::String("tunnels".into()), tunnel_values(&verge.tunnels));
+        if verge.tunnels.is_empty() {
+            root.remove(&Value::String("tunnels".into()));
+        } else {
+            root.insert(Value::String("tunnels".into()), tunnel_values(&verge.tunnels));
+        }
     }
 }
 
@@ -1543,18 +1607,22 @@ fn verge_view(verge: &Value, clash: &Value, runtime: &Value) -> VergeView {
     view.unified_delay = bool_at(live, "unified-delay", false);
     view.log_level = text_at(live, "log-level", "info");
     view.mode = text_at(live, "mode", "rule");
-    if let Some(tun) = live.get("tun") {
-        if let Some(enable) = tun.get("enable").and_then(|v| v.as_bool()) {
+    let tun_doc = clash.get("tun").or_else(|| live.get("tun"));
+    if let Some(tun) = tun_doc {
+        if verge.get("enable_tun_mode").is_none()
+            && let Some(enable) = tun.get("enable").and_then(|v| v.as_bool())
+        {
             view.tun = enable;
         }
         view.tun_detail.stack = text_at(tun, "stack", "gvisor");
-        view.tun_detail.device = text_at(tun, "device", "Mihomo");
+        view.tun_detail.device = text_at(tun, "device", "");
         view.tun_detail.auto_route = bool_at(tun, "auto-route", true);
         view.tun_detail.auto_redirect = bool_at(tun, "auto-redirect", false);
         view.tun_detail.auto_detect = bool_at(tun, "auto-detect-interface", true);
         view.tun_detail.strict_route = bool_at(tun, "strict-route", false);
-        view.tun_detail.mtu = number_at(tun, "mtu", 1500) as u64;
-        view.tun_detail.dns_hijack = join_list(tun, "dns-hijack");
+        view.tun_detail.mtu = number_at(tun, "mtu", 9000) as u64;
+        let hijack = join_list(tun, "dns-hijack");
+        view.tun_detail.dns_hijack = if hijack.is_empty() { "any:53".into() } else { hijack };
         view.tun_detail.dns_mode = text_at(tun, "dns-mode", "");
         view.tun_detail.route_exclude = join_list(tun, "route-exclude-address");
     }
@@ -2194,17 +2262,18 @@ const RULES_TEMPLATE: &str = "# Profile Enhancement Rules Template for Clash Ver
 const PROXIES_TEMPLATE: &str = "# Profile Enhancement Proxies Template for Clash Verge\n\nprepend: []\n\nappend: []\n\ndelete: []\n";
 const GROUPS_TEMPLATE: &str = "# Profile Enhancement Groups Template for Clash Verge\n\nprepend: []\n\nappend: []\n\ndelete: []\n";
 
-fn write_tun(map: &mut Mapping, enabled: bool, detail: &TunView) {
+fn write_tun(map: &mut Mapping, enabled: bool, detail: &TunView, explicit_save: bool) {
     map.insert(Value::String("enable".into()), Value::Bool(enabled));
-    map.insert(Value::String("stack".into()), Value::String(if detail.stack.is_empty() { "gvisor".into() } else { detail.stack.clone() }));
-    let device = if !detail.device.is_empty() {
-        detail.device.clone()
-    } else if cfg!(target_os = "macos") {
-        "utun1024".into()
-    } else {
-        "Mihomo".into()
-    };
-    map.insert(Value::String("device".into()), Value::String(device));
+    map.insert(
+        Value::String("stack".into()),
+        Value::String(if detail.stack.trim().is_empty() { "gvisor".into() } else { detail.stack.trim().to_string() }),
+    );
+    let device = detail.device.trim();
+    if !device.is_empty() {
+        map.insert(Value::String("device".into()), Value::String(device.to_string()));
+    } else if explicit_save {
+        map.remove(&Value::String("device".into()));
+    }
     map.insert(Value::String("auto-route".into()), Value::Bool(detail.auto_route));
     if cfg!(target_os = "linux") {
         map.insert(Value::String("auto-redirect".into()), Value::Bool(detail.auto_route && detail.auto_redirect));
@@ -2213,14 +2282,30 @@ fn write_tun(map: &mut Mapping, enabled: bool, detail: &TunView) {
     }
     map.insert(Value::String("auto-detect-interface".into()), Value::Bool(detail.auto_detect));
     map.insert(Value::String("strict-route".into()), Value::Bool(detail.strict_route));
-    map.insert(Value::String("mtu".into()), Value::from(detail.mtu.max(576) as i64));
-    map.insert(Value::String("dns-hijack".into()), split_values(&detail.dns_hijack));
+    if explicit_save || (detail.mtu >= 576 && detail.mtu != 9000) || map.contains_key(&Value::String("mtu".into())) {
+        map.insert(Value::String("mtu".into()), Value::from(detail.mtu.max(576) as i64));
+    }
+    let hijack = match split_values(&detail.dns_hijack) {
+        Value::Sequence(items) if !items.is_empty() => Value::Sequence(items),
+        _ => Value::Sequence(vec![Value::String("any:53".into())]),
+    };
+    map.insert(Value::String("dns-hijack".into()), hijack);
     if detail.dns_mode.trim().is_empty() {
-        map.remove(&Value::String("dns-mode".into()));
+        if explicit_save {
+            map.remove(&Value::String("dns-mode".into()));
+        }
     } else {
         map.insert(Value::String("dns-mode".into()), Value::String(detail.dns_mode.trim().to_string()));
     }
-    map.insert(Value::String("route-exclude-address".into()), split_values(&detail.route_exclude));
+    match split_values(&detail.route_exclude) {
+        Value::Sequence(items) if !items.is_empty() => {
+            map.insert(Value::String("route-exclude-address".into()), Value::Sequence(items));
+        }
+        _ if explicit_save => {
+            map.remove(&Value::String("route-exclude-address".into()));
+        }
+        _ => {}
+    }
 }
 
 fn tune_dns_for_tun(root: &mut Mapping, ipv6: bool) {
@@ -2239,6 +2324,22 @@ fn tune_dns_for_tun(root: &mut Mapping, ipv6: bool) {
         if ipv6 && !dns.contains_key(&Value::String("fake-ip-range6".into())) {
             dns.insert(Value::String("fake-ip-range6".into()), Value::String("2001:2::0/64".into()));
         }
+    } else {
+        dns.insert(Value::String("enable".into()), Value::Bool(true));
+    }
+    let nameserver_empty = match dns.get(Value::String("nameserver".into())) {
+        Some(Value::Sequence(items)) => items.is_empty(),
+        _ => true,
+    };
+    if nameserver_empty {
+        dns.insert(
+            Value::String("nameserver".into()),
+            Value::Sequence(vec![
+                Value::String("223.5.5.5".into()),
+                Value::String("119.29.29.29".into()),
+                Value::String("8.8.8.8".into()),
+            ]),
+        );
     }
     root.insert(Value::String("dns".into()), Value::Mapping(dns));
 }
@@ -2550,5 +2651,99 @@ impl Store {
         let serialized = serde_yaml_ng::to_string(&doc).context("序列化规则扩展失败")?;
         self.save_profile_file(&rules_uid, &serialized)?;
         Ok(replaced)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verge_tun_mode_is_authoritative_over_stale_runtime_yaml() {
+        let verge: Value = serde_yaml_ng::from_str("enable_tun_mode: true\nenable_external_controller: false\n").unwrap();
+        let clash: Value = serde_yaml_ng::from_str(
+            "tun:\n  enable: true\n  stack: gvisor\n  auto-route: true\n  dns-hijack:\n  - any:53\n",
+        )
+        .unwrap();
+        let runtime: Value = serde_yaml_ng::from_str(
+            "mixed-port: 7897\ntun:\n  enable: false\n  dns-hijack: []\n",
+        )
+        .unwrap();
+
+        let view = verge_view(&verge, &clash, &runtime);
+        assert!(view.tun, "verge.yaml enable_tun_mode=true must not be overridden by stale runtime yaml");
+        assert_eq!(view.tun_detail.device, "");
+        assert_eq!(view.tun_detail.mtu, 9000);
+        assert_eq!(view.tun_detail.dns_hijack, "any:53");
+    }
+
+    #[test]
+    fn write_tun_guards_dns_hijack_and_preserves_unset_device() {
+        let mut map = Mapping::new();
+        let detail = TunView {
+            dns_hijack: String::new(),
+            device: String::new(),
+            mtu: 9000,
+            route_exclude: String::new(),
+            ..TunView::default()
+        };
+        write_tun(&mut map, true, &detail, false);
+
+        assert_eq!(map.get(Value::String("enable".into())).and_then(Value::as_bool), Some(true));
+        assert!(map.get(Value::String("device".into())).is_none());
+        assert!(map.get(Value::String("route-exclude-address".into())).is_none());
+        assert_eq!(
+            map.get(Value::String("dns-hijack".into()))
+                .and_then(Value::as_sequence)
+                .and_then(|s| s.first())
+                .and_then(Value::as_str),
+            Some("any:53")
+        );
+    }
+
+    #[test]
+    fn runtime_generation_keeps_tun_dns_and_strips_pipe() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("clash-verge-gpui-store-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("profiles"))?;
+        fs::write(
+            root.join("verge.yaml"),
+            "enable_tun_mode: true\nenable_external_controller: false\nverge_mixed_port: 7897\n",
+        )?;
+        fs::write(
+            root.join("config.yaml"),
+            "mixed-port: 7897\nexternal-controller-pipe: \\\\.\\pipe\\stale\ntun:\n  enable: true\n  stack: gvisor\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:\n  - any:53\n",
+        )?;
+        fs::write(
+            root.join("profiles.yaml"),
+            "current: p1\nitems:\n- uid: p1\n  type: local\n  name: test\n  file: p1.yaml\n",
+        )?;
+        fs::write(
+            root.join("profiles/p1.yaml"),
+            "proxies:\n- name: node1\n  type: socks5\n  server: 127.0.0.1\n  port: 1080\nproxy-groups:\n- name: PROXY\n  type: select\n  proxies:\n  - node1\nrules:\n- MATCH,PROXY\n",
+        )?;
+
+        let store = Store {
+            home: root.clone(),
+            dns_notice: std::sync::Mutex::new(None),
+            enhance_notice: std::sync::Mutex::new(None),
+        };
+        let state = store.load();
+        assert!(state.verge.tun);
+        let runtime_path = store.write_runtime_from_profile("p1", &state.verge)?;
+        let doc: Value = serde_yaml_ng::from_str(&fs::read_to_string(&runtime_path)?)?;
+
+        assert_eq!(doc["tun"]["enable"].as_bool(), Some(true));
+        assert!(doc["tun"].get("device").is_none());
+        assert_eq!(doc["dns"]["enable"].as_bool(), Some(true));
+        assert!(doc["dns"]["nameserver"].as_sequence().is_some_and(|s| !s.is_empty()));
+        assert!(doc.get("external-controller-pipe").is_none());
+        assert!(doc.get("tunnels").is_none());
+        if cfg!(windows) {
+            assert_eq!(doc["external-controller"].as_str(), Some(""));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }
