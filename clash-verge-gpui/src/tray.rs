@@ -71,7 +71,7 @@ impl Default for TraySnap {
             custom_tun: false,
             profiles: Vec::new(),
             groups: Vec::new(),
-            version: "2.5.9".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             env_text: String::new(),
             profile_name: String::new(),
             auto_lite: false,
@@ -125,7 +125,7 @@ pub fn from_snapshot(snap: &Snapshot) -> TraySnap {
         custom_tun: verge.tun_tray_icon,
         groups: snap.groups.iter().filter(|group| !group.nodes.is_empty()).cloned().map(group_of).collect(),
         profiles,
-        version: if verge.version.is_empty() { "2.5.9".into() } else { verge.version.clone() },
+        version: if verge.version.is_empty() { env!("CARGO_PKG_VERSION").into() } else { verge.version.clone() },
         env_text: env_text(verge),
         profile_name,
         auto_lite: verge.auto_lightweight,
@@ -260,7 +260,6 @@ mod windows {
     const MF_SEPARATOR: u32 = 0x800;
     const IMAGE_ICON: u32 = 1;
     const LR_LOADFROMFILE: u32 = 0x10;
-    const LR_DEFAULTSIZE: u32 = 0x40;
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 2;
 

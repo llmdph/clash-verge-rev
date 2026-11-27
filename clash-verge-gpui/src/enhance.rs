@@ -444,7 +444,7 @@ struct Owned {
 }
 
 fn owned_fields(config: &Mapping, dns_lock: Option<&DnsLock>) -> Owned {
-    let mut tun_keys = TUN_KEYS.to_vec();
+    let tun_keys = TUN_KEYS.to_vec();
     #[cfg(target_os = "linux")]
     tun_keys.push("auto-redirect");
     Owned {

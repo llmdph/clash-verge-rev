@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use sha2::Digest as _;
 use serde_yaml_ng::{Mapping, Value};
 
@@ -293,23 +293,6 @@ impl Store {
         if target != index {
             seq.swap(index, target);
         }
-        write_yaml(&path, &doc)
-    }
-
-    pub fn rename_profile(&self, uid: &str, name: &str) -> Result<()> {
-        let path = self.home.join("profiles.yaml");
-        let mut doc = read_yaml(&path);
-        let root = doc.as_mapping_mut().context("订阅配置格式不正确")?;
-        let seq = root
-            .get_mut(&Value::String("items".into()))
-            .and_then(|value| value.as_sequence_mut())
-            .context("订阅列表为空")?;
-        let item = seq
-            .iter_mut()
-            .find(|item| text_of(item.get("uid")) == uid)
-            .context("找不到订阅")?;
-        let map = item.as_mapping_mut().context("订阅格式不正确")?;
-        map.insert(Value::String("name".into()), Value::String(name.trim().to_string()));
         write_yaml(&path, &doc)
     }
 
@@ -1237,6 +1220,7 @@ fn verge_view(verge: &Value, clash: &Value, runtime: &Value) -> VergeView {
         view.tun_detail.strict_route = bool_at(tun, "strict-route", false);
         view.tun_detail.mtu = number_at(tun, "mtu", 1500) as u64;
         view.tun_detail.dns_hijack = join_list(tun, "dns-hijack");
+        view.tun_detail.dns_mode = text_at(tun, "dns-mode", "");
         view.tun_detail.route_exclude = join_list(tun, "route-exclude-address");
     }
     view.socks_enabled = bool_at(verge, "verge_socks_enabled", false);
@@ -1522,10 +1506,6 @@ fn new_uid() -> String {
 
 fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
-}
-
-fn now_millis() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
 fn text_of(value: Option<&Value>) -> String {
@@ -1911,6 +1891,11 @@ fn write_tun(map: &mut Mapping, enabled: bool, detail: &TunView) {
     map.insert(Value::String("strict-route".into()), Value::Bool(detail.strict_route));
     map.insert(Value::String("mtu".into()), Value::from(detail.mtu.max(576) as i64));
     map.insert(Value::String("dns-hijack".into()), split_values(&detail.dns_hijack));
+    if detail.dns_mode.trim().is_empty() {
+        map.remove(&Value::String("dns-mode".into()));
+    } else {
+        map.insert(Value::String("dns-mode".into()), Value::String(detail.dns_mode.trim().to_string()));
+    }
     map.insert(Value::String("route-exclude-address".into()), split_values(&detail.route_exclude));
 }
 
@@ -2124,5 +2109,117 @@ pub fn save_proxy_head(profile: &str, group: &str, state: &ProxyHeadState) {
     all.entry(profile.to_string()).or_default().insert(group.to_string(), state.clone());
     if let Ok(body) = serde_json::to_string(&all) {
         let _ = fs::write(path, body);
+    }
+}
+
+pub fn load_unlock_cache() -> Vec<UnlockRow> {
+    let path = app_home().join("unlock-cache.json");
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_unlock_cache(rows: &[UnlockRow]) {
+    let path = app_home().join("unlock-cache.json");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(body) = serde_json::to_string_pretty(rows) {
+        let _ = fs::write(path, body);
+    }
+}
+
+fn matches_connection_rule(raw: &str, rule_type: &str, rule_value: &str) -> bool {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    let has_no_resolve = matches!(rule_type, "IP-CIDR" | "IP-CIDR6")
+        && parts.len() == 4
+        && parts[3] == "no-resolve";
+    if parts.len() != 3 && !has_no_resolve {
+        return false;
+    }
+    if matches!(rule_type, "DOMAIN" | "DOMAIN-SUFFIX") {
+        parts[0] == rule_type && parts[1].eq_ignore_ascii_case(rule_value)
+    } else {
+        parts[0] == rule_type && parts[1] == rule_value
+    }
+}
+
+/// Finds an existing rule policy for `(rule_type, rule_value)` in the active profile's rules extension.
+pub fn find_connection_rule_policy(rule_type: &str, rule_value: &str) -> Option<String> {
+    let store = Store::new();
+    let current = store.load().profiles.into_iter().find(|card| card.current)?;
+    let rules_uid = current.option.rules;
+    if rules_uid.is_empty() {
+        return None;
+    }
+    let body = store.read_profile_text(&rules_uid).ok()?;
+    let doc: Value = serde_yaml_ng::from_str(&body).ok()?;
+    let map = doc.as_mapping()?;
+    for key in ["prepend", "append"] {
+        let Some(seq) = map.get(Value::String(key.into())).and_then(Value::as_sequence) else {
+            continue;
+        };
+        for item in seq {
+            let Some(raw) = item.as_str() else { continue };
+            if matches_connection_rule(raw, rule_type, rule_value) {
+                let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+                if let Some(policy) = parts.get(2) {
+                    return Some((*policy).to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+impl Store {
+    /// Inserts or updates a rule in the active profile's linked rules extension file.
+    /// Returns `Ok(true)` if an existing rule was updated, `Ok(false)` if a new rule was prepended.
+    pub fn upsert_connection_rule(&self, rule_type: &str, rule_value: &str, policy: &str) -> Result<bool> {
+        let current = self.current_uid().context("没有正在使用的订阅")?;
+        let rules_uid = self.ensure_link(&current, "rules")?;
+        let body = self.read_profile_text(&rules_uid).unwrap_or_else(|_| RULES_TEMPLATE.to_string());
+        let mut doc = serde_yaml_ng::from_str::<Value>(&body).unwrap_or_else(|_| Value::Mapping(Mapping::new()));
+        if doc.as_mapping().is_none() {
+            doc = Value::Mapping(Mapping::new());
+        }
+        let map = doc.as_mapping_mut().context("规则扩展格式不正确")?;
+        let rule_line = format!("{rule_type},{rule_value},{policy}");
+        let mut replaced = false;
+        for key in ["prepend", "append"] {
+            let k = Value::String(key.into());
+            let Some(seq) = map.get_mut(&k).and_then(Value::as_sequence_mut) else {
+                continue;
+            };
+            let mut next = Vec::with_capacity(seq.len());
+            for item in seq.drain(..) {
+                if let Some(raw) = item.as_str() {
+                    if matches_connection_rule(raw, rule_type, rule_value) {
+                        if !replaced {
+                            replaced = true;
+                            let suffix = if raw.split(',').count() == 4 { ",no-resolve" } else { "" };
+                            next.push(Value::String(format!("{rule_line}{suffix}")));
+                        }
+                        continue;
+                    }
+                }
+                next.push(item);
+            }
+            *seq = next;
+        }
+        if !replaced {
+            let prepend_key = Value::String("prepend".into());
+            let entry = map.entry(prepend_key).or_insert_with(|| Value::Sequence(Vec::new()));
+            if entry.as_sequence().is_none() {
+                *entry = Value::Sequence(Vec::new());
+            }
+            if let Some(seq) = entry.as_sequence_mut() {
+                seq.insert(0, Value::String(rule_line));
+            }
+        }
+        let serialized = serde_yaml_ng::to_string(&doc).context("序列化规则扩展失败")?;
+        self.save_profile_file(&rules_uid, &serialized)?;
+        Ok(replaced)
     }
 }

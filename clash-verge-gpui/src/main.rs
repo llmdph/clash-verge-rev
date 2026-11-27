@@ -4,6 +4,7 @@ mod app;
 mod elevate;
 mod enhance;
 mod hotkey;
+mod motion;
 mod webdav;
 mod bridge;
 mod model;
@@ -17,15 +18,15 @@ use crate::style::*;
 use std::fs;
 use std::panic;
 
-use gpui_kit::{Bounds, Size, WindowBounds, px, size};
-use gpui_kit::component::{TitleBar, WindowExt as _};
+use gpui_kit::{Bounds, WindowBounds, px, size};
+use gpui_kit::component::TitleBar;
 
 fn main() {
     install_panic_log();
     gpui_kit::application().with_assets(BrandAssets).run(|cx| {
         gpui_kit::init(cx);
         let mut options = TitleBar::window_options();
-        options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1180.), px(760.)), cx)));
+        options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1220.), px(780.)), cx)));
         options.window_min_size = Some(size(px(960.), px(640.)));
         gpui_kit::open_window(options, cx, |window, cx| {
             window.set_window_title("Clash Verge");
@@ -50,9 +51,6 @@ fn install_panic_log() {
         previous(info);
     }));
 }
-
-#[allow(dead_code)]
-fn _keep_size(size: Size<gpui_kit::Pixels>) -> Size<gpui_kit::Pixels> { size }
 
 struct BrandAssets;
 

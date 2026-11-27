@@ -1,6 +1,6 @@
 [package]
 name = "clash-verge-gpui"
-version = "2.5.9"
+version = "2.6.0"
 edition = "2024"
 description = "Clash Verge native desktop client built on gpui-kit."
 license = "GPL-3.0-only"
@@ -34,3 +34,5 @@ clash_verge_service_ipc = { git = "https://github.com/clash-verge-rev/clash-verg
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56.0"
 windows-sys = { workspace = true }
+
+[lints]

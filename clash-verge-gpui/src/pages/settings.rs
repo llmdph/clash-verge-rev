@@ -1,991 +1,3785 @@
-use crate::style::*;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, Textarea, TextareaState};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::{h_flex, v_flex, Sizable as _};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{div, px, rgb, Context, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, ParentElement, SharedString, Window};
-
 use crate::app::{VergeApp, set_input};
 use crate::bridge::open_url;
 use crate::model::*;
-use crate::widgets::{card_bg, ink, line, muted, page_frame, section_card, setting_row};
+use crate::motion;
+use crate::style::*;
+use crate::widgets::{
+    accent, card_bg, danger_color, hover_bg, info_color, ink, line, line_strong, modal_shell,
+    muted, page_frame, proto_badge, section_card_icon, segmented_tabs, setting_link, setting_row,
+    status_pill, subtle, success_color, warning_color, well_bg,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    Keystroke, MouseButton, ParentElement, SharedString, Window, div, px, rgb,
+};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Copy)]
+enum SearchTarget {
+    Panel(&'static str),
+    NetGear(&'static str),
+    Section(&'static str),
+    ActionRuntime,
+}
+
+#[derive(Clone, Copy)]
+struct SearchEntry {
+    id: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    section_zh: &'static str,
+    section_en: &'static str,
+    path_zh: &'static str,
+    path_en: &'static str,
+    keywords: &'static str,
+    icon: IconName,
+    target: SearchTarget,
+    platform: Option<&'static str>,
+}
+
+const SETTINGS_CATALOG: &[SearchEntry] = &[
+    // System Settings
+    SearchEntry {
+        id: "sys-tun",
+        zh: "虚拟网卡模式 (TUN)",
+        en: "TUN Mode",
+        section_zh: "系统设置",
+        section_en: "System Settings",
+        path_zh: "虚拟网卡设置",
+        path_en: "TUN Settings",
+        keywords: "tun vpn virtual nic stack device mtu dns hijack auto route strict route 虚拟网卡 堆栈 设备 路由",
+        icon: IconName::Shield,
+        target: SearchTarget::NetGear("tun"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "sys-tun-detail",
+        zh: "TUN 堆栈 / 设备 / MTU / DNS 劫持",
+        en: "TUN Stack / Device / MTU / DNS Hijack",
+        section_zh: "系统设置",
+        section_en: "System Settings",
+        path_zh: "虚拟网卡设置",
+        path_en: "TUN Settings",
+        keywords: "gvisor system mixed route exclude address auto detect redirect 排除网段 严格路由 自动路由",
+        icon: IconName::EthernetPort,
+        target: SearchTarget::NetGear("tun"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "sys-proxy",
+        zh: "系统代理",
+        en: "System Proxy",
+        section_zh: "系统设置",
+        section_en: "System Settings",
+        path_zh: "系统代理设置",
+        path_en: "System Proxy Settings",
+        keywords: "system proxy sysproxy pac bypass guard host 系统代理 绕过 守卫 代理主机",
+        icon: IconName::Monitor,
+        target: SearchTarget::NetGear("system"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "sys-pac",
+        zh: "PAC 模式与代理绕过",
+        en: "PAC Mode & Proxy Bypass",
+        section_zh: "系统设置",
+        section_en: "System Settings",
+        path_zh: "系统代理设置",
+        path_en: "System Proxy Settings",
+        keywords: "pac script bypass default guard duration proxy host 脚本 绕过 守卫间隔",
+        icon: IconName::FileCode,
+        target: SearchTarget::NetGear("system"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "sys-autolaunch",
+        zh: "开机自启",
+        en: "Launch at Login",
+        section_zh: "系统设置",
+        section_en: "System Settings",
+        path_zh: "系统设置",
+        path_en: "System Settings",
+        keywords: "auto launch startup boot login 开机 自启 启动",
+        icon: IconName::Power,
+        target: SearchTarget::Section("system"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "sys-silent",
+        zh: "静默启动",
+        en: "Silent Start",
+        section_zh: "系统设置",
+        section_en: "System Settings",
+        path_zh: "系统设置",
+        path_en: "System Settings",
+        keywords: "silent start minimize tray hidden 静默 启动 托盘",
+        icon: IconName::Shield,
+        target: SearchTarget::Section("system"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "sys-service",
+        zh: "服务模式 / 安装 / 卸载 / 修复 / Sidecar",
+        en: "Service Mode / Install / Uninstall / Repair / Sidecar",
+        section_zh: "系统设置",
+        section_en: "System Settings",
+        path_zh: "运行模式",
+        path_en: "Running Mode",
+        keywords: "service install uninstall reinstall repair sidecar running mode 服务 安装 卸载 重装 修复 运行模式",
+        icon: IconName::Server,
+        target: SearchTarget::Section("system"),
+        platform: None,
+    },
+    // Clash Settings
+    SearchEntry {
+        id: "clash-lan",
+        zh: "允许局域网连接",
+        en: "Allow LAN",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "Clash 设置",
+        path_en: "Clash Settings",
+        keywords: "allow lan local network share 局域网 共享",
+        icon: IconName::Cpu,
+        target: SearchTarget::Section("clash"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-dns",
+        zh: "DNS 覆写与高级配置",
+        en: "DNS Override & Configuration",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "DNS 配置",
+        path_en: "DNS Settings",
+        keywords: "dns override fake-ip redir-host nameserver fallback hosts geoip h3 listen policy 域名解析 覆写 黑名单 白名单",
+        icon: IconName::Globe,
+        target: SearchTarget::Panel("dns"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-ipv6",
+        zh: "IPv6",
+        en: "IPv6",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "Clash 设置",
+        path_en: "Clash Settings",
+        keywords: "ipv6 v6 dual stack 双栈",
+        icon: IconName::Globe,
+        target: SearchTarget::Section("clash"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-unified-delay",
+        zh: "统一延迟",
+        en: "Unified Delay",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "Clash 设置",
+        path_en: "Clash Settings",
+        keywords: "unified delay latency ping 统一延迟 测速",
+        icon: IconName::Zap,
+        target: SearchTarget::Section("clash"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-loglevel",
+        zh: "Clash 日志等级",
+        en: "Clash Log Level",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "Clash 设置",
+        path_en: "Clash Settings",
+        keywords: "log level debug info warning error silent 日志 等级",
+        icon: IconName::FileText,
+        target: SearchTarget::Section("clash"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-ports",
+        zh: "端口设置 (Mixed / SOCKS / HTTP / Redir / Tproxy)",
+        en: "Port Config (Mixed / SOCKS / HTTP / Redir / Tproxy)",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "端口设置",
+        path_en: "Port Config",
+        keywords: "port mixed socks http redir tproxy random 端口 混合 随机 透明代理",
+        icon: IconName::Plug,
+        target: SearchTarget::Panel("ports"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-controller",
+        zh: "外部控制器与 CORS 跨域",
+        en: "External Controller & CORS",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "外部控制器",
+        path_en: "External Controller",
+        keywords: "external controller address secret api cors origins private network 外部控制器 密钥 跨域",
+        icon: IconName::Terminal,
+        target: SearchTarget::Panel("controller"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-webui",
+        zh: "网页界面 (Web UI)",
+        en: "Web UI Dashboards",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "网页界面",
+        path_en: "Web UI",
+        keywords: "web ui dashboard metacubexd yacd zash 面板 网页界面",
+        icon: IconName::ExternalLink,
+        target: SearchTarget::Panel("web"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-core",
+        zh: "Clash 内核 / 升级 / 重启 / UWP",
+        en: "Clash Core / Upgrade / Restart / UWP",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "Clash 内核",
+        path_en: "Clash Core",
+        keywords: "core mihomo alpha release upgrade restart uwp 内核 升级 重启 正式版 预览版",
+        icon: IconName::Cpu,
+        target: SearchTarget::Panel("core"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-iface",
+        zh: "网络接口",
+        en: "Network Interfaces",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "网络接口",
+        path_en: "Network Interfaces",
+        keywords: "network interface ip ipv4 ipv6 mac adapter 网卡 接口 地址",
+        icon: IconName::Network,
+        target: SearchTarget::Panel("iface"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-geo",
+        zh: "更新地理数据 (GeoIP / GeoSite)",
+        en: "Update Geo Data (GeoIP / GeoSite)",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "地理数据",
+        path_en: "Geo Data",
+        keywords: "geo geoip geosite mmdb update 地理数据 更新",
+        icon: IconName::RefreshCw,
+        target: SearchTarget::Panel("geo"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "clash-tunnels",
+        zh: "流量隧道",
+        en: "Tunnels",
+        section_zh: "Clash 设置",
+        section_en: "Clash Settings",
+        path_zh: "流量隧道",
+        path_en: "Tunnels",
+        keywords: "tunnel tcp udp forward local target proxy 隧道 转发",
+        icon: IconName::Cable,
+        target: SearchTarget::Panel("tunnels"),
+        platform: None,
+    },
+    // Verge Basic
+    SearchEntry {
+        id: "basic-lang",
+        zh: "语言",
+        en: "Language",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "Verge 基础设置",
+        path_en: "Verge Basic",
+        keywords: "language locale zh en chinese english 语言 中文 英文",
+        icon: IconName::Languages,
+        target: SearchTarget::Section("basic"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "basic-theme-mode",
+        zh: "主题模式 (浅色 / 深色 / 跟随系统)",
+        en: "Theme Mode (Light / Dark / System)",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "Verge 基础设置",
+        path_en: "Verge Basic",
+        keywords: "theme mode light dark system appearance 主题 浅色 深色 暗色 跟随系统",
+        icon: IconName::Palette,
+        target: SearchTarget::Section("basic"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "basic-theme-custom",
+        zh: "主题配色 / 字体 / CSS 注入",
+        en: "Theme Colors / Font / CSS Injection",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "主题设置",
+        path_en: "Theme Setting",
+        keywords: "theme color primary secondary font family css injection 主题 配色 颜色 字体 注入",
+        icon: IconName::Palette,
+        target: SearchTarget::Panel("theme"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "basic-tray-click",
+        zh: "托盘点击事件",
+        en: "Tray Click Event",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "Verge 基础设置",
+        path_en: "Verge Basic",
+        keywords: "tray click event main window menu system proxy tun 托盘 点击 事件",
+        icon: IconName::SlidersHorizontal,
+        target: SearchTarget::Section("basic"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "basic-env",
+        zh: "复制环境变量",
+        en: "Copy Env Type",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "Verge 基础设置",
+        path_en: "Verge Basic",
+        keywords: "copy env terminal bash cmd powershell nushell fish http_proxy 环境变量 终端 复制",
+        icon: IconName::Terminal,
+        target: SearchTarget::Section("basic"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "basic-start-page",
+        zh: "启动页",
+        en: "Start Page",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "Verge 基础设置",
+        path_en: "Verge Basic",
+        keywords: "start page default route home proxies profiles 启动页 默认页面",
+        icon: IconName::LayoutGrid,
+        target: SearchTarget::Section("basic"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "basic-startup-script",
+        zh: "启动脚本",
+        en: "Startup Script",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "Verge 基础设置",
+        path_en: "Verge Basic",
+        keywords: "startup script browse 启动脚本",
+        icon: IconName::FileCode,
+        target: SearchTarget::Section("basic"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "basic-layout",
+        zh: "界面设置 (侧边栏 / 流量图 / 通知 / 托盘图标)",
+        en: "Layout Settings (Sidebar / Traffic Graph / Notice / Tray Icons)",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "界面设置",
+        path_en: "Layout Settings",
+        keywords: "layout sidebar collapse traffic graph memory group icon toast notice tray speed menu icon navigator 界面 布局 侧边栏 流量图 内存 通知 托盘图标",
+        icon: IconName::LayoutGrid,
+        target: SearchTarget::Panel("layout"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "basic-misc",
+        zh: "杂项设置 (日志 / 延迟测试 / 代理列数 / 守卫)",
+        en: "Misc Settings (App Log / Latency Test / Columns / Guard)",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "杂项设置",
+        path_en: "Misc Settings",
+        keywords: "misc auto update app log size count close connection builtin enhanced proxy column clean delay latency timeout url bypass guard pac 杂项 自动更新 日志清理 延迟测试 代理列数",
+        icon: IconName::SlidersHorizontal,
+        target: SearchTarget::Panel("misc"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "basic-hotkey",
+        zh: "全局热键与快捷键",
+        en: "Global Hotkeys & Shortcuts",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "热键设置",
+        path_en: "Hotkey Settings",
+        keywords: "hotkey shortcut global keybind rule global direct dashboard proxy tun lite 热键 快捷键",
+        icon: IconName::Keyboard,
+        target: SearchTarget::Panel("hotkey"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "basic-lite",
+        zh: "轻量模式设置",
+        en: "Lite Mode Settings",
+        section_zh: "Verge 基础设置",
+        section_en: "Verge Basic",
+        path_zh: "轻量模式设置",
+        path_en: "Lite Mode Settings",
+        keywords: "lite lightweight mode auto enter delay close window 轻量模式 自动进入 延迟",
+        icon: IconName::Feather,
+        target: SearchTarget::Panel("lite"),
+        platform: None,
+    },
+    // Verge Advanced
+    SearchEntry {
+        id: "adv-backup",
+        zh: "备份与 WebDAV 云备份",
+        en: "Backup & WebDAV Cloud Sync",
+        section_zh: "Verge 高级设置",
+        section_en: "Verge Advanced",
+        path_zh: "备份设置",
+        path_en: "Backup & WebDAV",
+        keywords: "backup restore import export local webdav cloud schedule interval zip 备份 恢复 导出 导入 云备份",
+        icon: IconName::DatabaseBackup,
+        target: SearchTarget::Panel("backup"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "adv-runtime",
+        zh: "查看运行时配置",
+        en: "View Runtime Config",
+        section_zh: "Verge 高级设置",
+        section_en: "Verge Advanced",
+        path_zh: "运行时配置",
+        path_en: "Runtime Config",
+        keywords: "runtime config yaml view inspect 运行时配置 查看",
+        icon: IconName::FileCode,
+        target: SearchTarget::ActionRuntime,
+        platform: None,
+    },
+    SearchEntry {
+        id: "adv-folders",
+        zh: "打开配置 / 内核 / 日志目录",
+        en: "Open App / Core / Logs Folder",
+        section_zh: "Verge 高级设置",
+        section_en: "Verge Advanced",
+        path_zh: "Verge 高级设置",
+        path_en: "Verge Advanced",
+        keywords: "open folder dir conf core logs directory 打开目录 配置目录 内核目录 日志目录",
+        icon: IconName::FolderOpen,
+        target: SearchTarget::Section("advanced"),
+        platform: None,
+    },
+    SearchEntry {
+        id: "adv-update",
+        zh: "检查更新与版本信息",
+        en: "Check Updates & Version",
+        section_zh: "Verge 高级设置",
+        section_en: "Verge Advanced",
+        path_zh: "Verge 高级设置",
+        path_en: "Verge Advanced",
+        keywords: "check update download release version diagnostics devtools quit 检查更新 下载 版本 诊断 开发者工具 退出",
+        icon: IconName::Download,
+        target: SearchTarget::Section("advanced"),
+        platform: None,
+    },
+];
 
 impl VergeApp {
     pub(crate) fn settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.settings_query.trim().to_string();
+        let has_query = !query.is_empty();
+
+        let search_input = div().w(px(240.)).child(
+            Input::new(&self.settings_search_input)
+                .small()
+                .prefix(Icon::new(IconName::Search).xsmall().text_color(subtle(cx)))
+                .when(has_query, |input| {
+                    input.suffix(
+                        Button::new("settings-search-clear")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::X)
+                            .tooltip(self.say("清空搜索", "Clear search"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                set_input(&this.settings_search_input, "", window, cx);
+                                this.settings_query.clear();
+                                cx.notify();
+                            })),
+                    )
+                }),
+        );
+
         let actions = h_flex()
             .gap_2()
-            .child(Button::new("doc").ghost().small().label(self.say("使用手册", "Manual")).on_click(|_, _, _| open_url("https://clash-verge-rev.github.io/index.html")))
-            .child(Button::new("tg").ghost().small().label("Telegram").on_click(|_, _, _| open_url("https://t.me/clash_verge_re")))
-            .child(Button::new("gh").ghost().small().label("GitHub").on_click(|_, _, _| open_url("https://github.com/clash-verge-rev/clash-verge-rev")));
+            .items_center()
+            .child(search_input)
+            .child(
+                Button::new("doc")
+                    .ghost()
+                    .small()
+                    .icon(IconName::BookOpen)
+                    .label(self.say("使用手册", "Manual"))
+                    .on_click(|_, _, _| open_url("https://clash-verge-rev.github.io/index.html")),
+            )
+            .child(
+                Button::new("tg")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Send)
+                    .label("Telegram")
+                    .on_click(|_, _, _| open_url("https://t.me/clash_verge_re")),
+            )
+            .child(
+                Button::new("gh")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Github)
+                    .label("GitHub")
+                    .on_click(|_, _, _| open_url("https://github.com/clash-verge-rev/clash-verge-rev")),
+            );
+
         let panel = self.mark_text("settings-panel");
         let dns_confirm = self.mark_text("dns-confirm");
-        let body = v_flex().w_full().gap_3().child(
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap_3()
-                .flex_wrap()
-                .child(v_flex().w(px(460.)).flex_grow(1.).gap_3().child(self.system_settings(cx)).child(self.clash_settings(cx)))
-                .child(v_flex().w(px(460.)).flex_grow(1.).gap_3().child(self.verge_settings(cx)).child(self.backup_settings(cx))),
-        ).when(!panel.is_empty(), |this| this.child(self.settings_panel(window, &panel, cx)))
-            .when(!dns_confirm.is_empty(), |this| this.child(self.dns_confirm_dialog(&dns_confirm, cx)));
-        page_frame(cx, self.say("设置", "Settings"), actions, body)
+
+        let body = v_flex()
+            .w_full()
+            .gap_4()
+            .when(has_query, |col| col.child(self.settings_search_results(&query, cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_4()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .w(px(460.))
+                            .min_w(px(320.))
+                            .flex_grow(1.)
+                            .gap_4()
+                            .child(self.system_settings(cx))
+                            .child(self.clash_settings(cx)),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(460.))
+                            .min_w(px(320.))
+                            .flex_grow(1.)
+                            .gap_4()
+                            .child(self.verge_settings(cx))
+                            .child(self.backup_settings(cx)),
+                    ),
+            );
+
+        let page = page_frame(cx, self.say("设置", "Settings"), actions, body);
+        let panel_modal = if panel.is_empty() {
+            None
+        } else {
+            Some(self.settings_panel_modal(window, &panel, cx))
+        };
+        let dns_modal = if dns_confirm.is_empty() {
+            None
+        } else {
+            Some(self.dns_confirm_modal(&dns_confirm, cx))
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .child(page)
+            .children(panel_modal)
+            .children(dns_modal)
     }
 
+    fn settings_search_results(&mut self, query: &str, cx: &mut Context<Self>) -> AnyElement {
+        let matches = search_settings_catalog(query);
+        let count = matches.len();
+        let header_title = if self.en() {
+            format!("Search Results ({count})")
+        } else {
+            format!("搜索结果 ({count})")
+        };
 
-    fn dns_confirm_dialog(&mut self, source: &str, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let confirm = source.to_string();
-        v_flex()
+        let content: AnyElement = if matches.is_empty() {
+            h_flex()
+                .w_full()
+                .py(px(18.))
+                .px(px(12.))
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_sm()
+                .text_color(muted(cx))
+                .child(Icon::new(IconName::Search).small().text_color(subtle(cx)))
+                .child(self.say("没有找到匹配的设置项", "No matching settings found"))
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap(px(2.))
+                .children(matches.into_iter().take(16).map(|entry| {
+                    let title = self.say(entry.zh, entry.en).to_string();
+                    let section = self.say(entry.section_zh, entry.section_en).to_string();
+                    let path = self.say(entry.path_zh, entry.path_en).to_string();
+                    let breadcrumb = if section == path {
+                        section
+                    } else {
+                        format!("{section} / {path}")
+                    };
+                    let target = entry.target;
+                    let badge_text = match target {
+                        SearchTarget::Panel(_) | SearchTarget::NetGear(_) => {
+                            self.say("弹窗", "Modal")
+                        }
+                        SearchTarget::ActionRuntime => self.say("查看", "View"),
+                        SearchTarget::Section(_) => self.say("定位", "Locate"),
+                    }
+                    .to_string();
+
+                    h_flex()
+                        .id(SharedString::from(format!("settings-hit-{}", entry.id)))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hover_bg(cx)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                set_input(&this.settings_search_input, "", window, cx);
+                                this.settings_query.clear();
+                                match target {
+                                    SearchTarget::Panel(panel_id) => {
+                                        this.set_mark("settings-highlight", "");
+                                        this.set_mark("settings-panel", panel_id);
+                                    }
+                                    SearchTarget::NetGear(gear) => {
+                                        this.set_mark("settings-highlight", "");
+                                        this.set_mark("net-gear", gear);
+                                    }
+                                    SearchTarget::Section(sec) => {
+                                        this.set_mark("settings-highlight", sec);
+                                    }
+                                    SearchTarget::ActionRuntime => {
+                                        this.set_mark("settings-highlight", "");
+                                        this.send(Cmd::ViewRuntime);
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(26.))
+                                        .h(px(26.))
+                                        .rounded(px(7.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(accent(cx).opacity(0.11))
+                                        .text_color(accent(cx))
+                                        .child(Icon::new(entry.icon).xsmall()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(ink(cx))
+                                                .text_ellipsis()
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted(cx))
+                                                .text_ellipsis()
+                                                .child(breadcrumb),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(proto_badge(badge_text, cx))
+                                .child(Icon::new(IconName::ChevronRight).xsmall().text_color(subtle(cx))),
+                        )
+                }))
+                .into_any_element()
+        };
+
+        let card = v_flex()
             .w_full()
-            .gap_2()
-            .p(px(12.))
-            .rounded(px(12.))
+            .rounded(px(14.))
             .bg(card_bg(cx))
             .border_1()
-            .border_color(rgb(0xFF9F0A))
-            .child(div().font_semibold().text_color(ink(cx)).child(self.say("是否开启 DNS 覆写？", "Turn on DNS override?")))
-            .child(div().text_sm().text_color(muted(cx)).whitespace_normal().child(self.say(
-                "当前订阅包含自定义 DNS 配置。开启 DNS 覆写可能覆盖这些配置，导致节点无法连接或部分网站无法访问。是否仍要开启？",
-                "This profile includes its own DNS settings. Turning override on can replace them and break connections. Turn it on anyway?",
-            )))
+            .border_color(accent(cx).opacity(0.45))
+            .shadow_md()
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(line(cx))
+                    .bg(well_bg(cx).opacity(0.5))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(IconName::Search).xsmall().text_color(accent(cx)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(ink(cx))
+                                    .child(header_title),
+                            ),
+                    )
+                    .child(
+                        Button::new("search-results-clear")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::X)
+                            .label(self.say("清空", "Clear"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                set_input(&this.settings_search_input, "", window, cx);
+                                this.settings_query.clear();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().w_full().p(px(8.)).child(content));
+
+        motion::popover_enter(card, "settings-search-results")
+    }
+
+    fn highlight_wrap(&self, section_id: &str, card: AnyElement, cx: &Context<Self>) -> AnyElement {
+        if self.mark_text("settings-highlight") != section_id {
+            return card;
+        }
+        div()
+            .w_full()
+            .rounded(px(16.))
+            .border_2()
+            .border_color(accent(cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.set_mark("settings-highlight", "");
+                    cx.notify();
+                }),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
+    fn link_row(
+        &self,
+        cx: &Context<Self>,
+        panel_id: &'static str,
+        label: impl Into<SharedString>,
+        hint: impl Into<SharedString>,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_mark("settings-highlight", "");
+                    this.set_mark("settings-panel", panel_id);
+                    cx.notify();
+                }),
+            )
+            .child(setting_link(cx, label, hint))
+            .into_any_element()
+    }
+
+    fn dns_confirm_modal(&mut self, source: &str, cx: &mut Context<Self>) -> AnyElement {
+        let confirm = source.to_string();
+        let body = v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                div()
+                    .w_full()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(warning_color().opacity(0.09))
+                    .border_1()
+                    .border_color(warning_color().opacity(0.32))
+                    .text_sm()
+                    .text_color(ink(cx))
+                    .whitespace_normal()
+                    .child(self.say(
+                        "当前订阅包含自定义 DNS 配置。开启 DNS 覆写可能覆盖这些配置，导致节点无法连接或部分网站无法访问。是否仍要开启？",
+                        "This profile includes its own DNS settings. Turning override on can replace them and break connections. Turn it on anyway?",
+                    )),
+            );
+
+        let footer = Some(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("dns-keep")
+                        .small()
+                        .ghost()
+                        .label(self.say("保持关闭", "Keep Off"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.marks.remove("dns-confirm");
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("dns-anyway")
+                        .small()
+                        .primary()
+                        .loading(self.busy("dns-override"))
+                        .label(self.say("仍然开启", "Turn On Anyway"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request(
+                                "dns-override",
+                                Cmd::SetDnsOverride {
+                                    enabled: true,
+                                    confirmation: confirm.clone(),
+                                },
+                            );
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
+
+        let on_close = cx.listener(|this, _: &(), _, cx| {
+            this.marks.remove("dns-confirm");
+            cx.notify();
+        });
+
+        modal_shell(
+            "dns-confirm",
+            440.0,
+            320.0,
+            self.say("是否开启 DNS 覆写？", "Turn on DNS override?"),
+            Some((IconName::TriangleAlert, warning_color())),
+            move |window, cx| on_close(&(), window, cx),
+            body,
+            footer,
+            cx,
+        )
+    }
+
+    fn system_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let verge = self.snap.verge.clone();
+        let (service_label, service_color) = if self.snap.service_running {
+            (self.say("服务模式运行中", "Service Active"), success_color())
+        } else if self.snap.service_installed {
+            (self.say("服务已安装 (未运行)", "Service Installed"), warning_color())
+        } else {
+            (self.say("Sidecar 模式", "Sidecar Mode"), muted(cx))
+        };
+
+        let card = section_card_icon(
+            cx,
+            IconName::Shield,
+            success_color(),
+            self.say("系统设置", "System Settings"),
+            v_flex()
+                .gap_1()
+                .pb(px(4.))
+                .child(setting_row(
+                    self.say("虚拟网卡模式 (TUN)", "TUN Mode"),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("set-tun-gear")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Settings)
+                                .tooltip(self.say("虚拟网卡设置", "TUN Settings"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_mark("net-gear", "tun");
+                                    cx.notify();
+                                })),
+                        )
+                        .child(self.hold(
+                            "tun",
+                            Switch::new("set-tun")
+                                .checked(verge.tun)
+                                .disabled(self.busy("tun"))
+                                .on_change(cx.listener(|this, on, _, cx| {
+                                    this.request("tun", Cmd::SetTun(*on));
+                                    cx.notify();
+                                })),
+                        )),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .px(px(10.))
+                        .pb(px(4.))
+                        .text_xs()
+                        .text_color(muted(cx))
+                        .whitespace_normal()
+                        .child(self.say(
+                            "接管系统所有流量。启用时通常不需要再打开系统代理。",
+                            "Takes over all system traffic. System proxy is usually unnecessary when TUN is enabled.",
+                        )),
+                )
+                .child(setting_row(
+                    self.say("系统代理", "System Proxy"),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("set-proxy-gear")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Settings)
+                                .tooltip(self.say("系统代理设置", "System Proxy Settings"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_mark("net-gear", "system");
+                                    cx.notify();
+                                })),
+                        )
+                        .child(self.hold(
+                            "sysproxy",
+                            Switch::new("set-proxy")
+                                .checked(verge.system_proxy)
+                                .disabled(self.busy("sysproxy"))
+                                .on_change(cx.listener(|this, on, _, cx| {
+                                    this.request("sysproxy", Cmd::SetSystemProxy(*on));
+                                    cx.notify();
+                                })),
+                        )),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .px(px(10.))
+                        .pb(px(4.))
+                        .text_xs()
+                        .text_color(muted(cx))
+                        .whitespace_normal()
+                        .child(self.say(
+                            "修改操作系统的代理设置。开启失败时，可以在系统设置里手动修改。",
+                            "Modifies operating system proxy settings automatically.",
+                        )),
+                )
+                .child(setting_row(
+                    self.say("开机自启", "Launch at Login"),
+                    self.hold(
+                        "autolaunch",
+                        Switch::new("set-launch")
+                            .checked(verge.auto_launch)
+                            .disabled(self.busy("autolaunch"))
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.request("autolaunch", Cmd::SetAutoLaunch(*on));
+                                cx.notify();
+                            })),
+                    ),
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("静默启动", "Silent Start"),
+                    Switch::new("set-silent")
+                        .checked(verge.silent_start)
+                        .on_change(cx.listener(|this, on, _, cx| {
+                            this.send(Cmd::SetSilentStart(*on));
+                            cx.notify();
+                        })),
+                    cx,
+                ))
+                .child(row_divider(cx))
+                .child(setting_row(
+                    self.say("运行模式", "Running Mode"),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(motion::pulsing_dot(
+                            "settings-service-dot",
+                            service_color,
+                            self.snap.service_running,
+                        ))
+                        .child(status_pill(service_label, service_color)),
+                    cx,
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .child(
+                            Button::new("install-service")
+                                .loading(self.busy("service"))
+                                .xsmall()
+                                .primary()
+                                .label(self.say("安装服务", "Install Service"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request("service", Cmd::InstallService);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("uninstall-service")
+                                .loading(self.busy("service"))
+                                .xsmall()
+                                .ghost()
+                                .label(self.say("卸载服务", "Uninstall"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request("service", Cmd::UninstallService);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("reinstall-service")
+                                .loading(self.busy("service"))
+                                .xsmall()
+                                .ghost()
+                                .label(self.say("重新安装", "Reinstall"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request("service", Cmd::ReinstallService);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("repair-service")
+                                .loading(self.busy("service"))
+                                .xsmall()
+                                .ghost()
+                                .label(self.say("修复服务", "Repair"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request("service", Cmd::RepairService);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("sidecar-service")
+                                .loading(self.busy("service"))
+                                .xsmall()
+                                .ghost()
+                                .label(self.say("使用 Sidecar", "Sidecar"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request("service", Cmd::ContinueSidecar);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+
+        self.highlight_wrap("system", card, cx)
+    }
+
+    fn clash_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let verge = self.snap.verge.clone();
+        let log_idx = match verge.log_level.as_str() {
+            "debug" => 0,
+            "info" => 1,
+            "warning" => 2,
+            "error" => 3,
+            "silent" => 4,
+            _ => 1,
+        };
+        let dns_on = self
+            .snap
+            .profiles
+            .iter()
+            .find(|item| item.current)
+            .map(|item| verge.dns_request(&item.uid).0)
+            .unwrap_or(false);
+        let dns_locked = self.snap.profiles.iter().all(|item| !item.current)
+            || !self.mark_text("dns-confirm").is_empty();
+
+        let controller_hint = if !verge.enable_external_controller {
+            self.say("已关闭", "Off").to_string()
+        } else if verge.controller.is_empty() {
+            "—".to_string()
+        } else {
+            verge.controller.clone()
+        };
+        let web_hint = format!("{}", self.web_list(cx).len());
+        let iface_hint = if self.ifaces.is_empty() {
+            String::new()
+        } else {
+            format!("{}", self.ifaces.len())
+        };
+        let tunnels_hint = if verge.tunnels.is_empty() {
+            self.say("无", "None").to_string()
+        } else {
+            format!("{}", verge.tunnels.len())
+        };
+
+        let card = section_card_icon(
+            cx,
+            IconName::Cpu,
+            accent(cx),
+            self.say("Clash 设置", "Clash Settings"),
+            v_flex()
+                .gap_1()
+                .pb(px(4.))
+                .child(setting_row(
+                    self.say("允许局域网连接", "Allow LAN"),
+                    self.hold(
+                        "allow-lan",
+                        Switch::new("allow-lan")
+                            .checked(verge.allow_lan)
+                            .disabled(self.busy("allow-lan"))
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.request("allow-lan", Cmd::SetAllowLan(*on));
+                                cx.notify();
+                            })),
+                    ),
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("DNS 覆写", "DNS Override"),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("open-dns")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Settings)
+                                .tooltip(self.say("配置 DNS", "Configure DNS"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_mark("settings-panel", "dns");
+                                    cx.notify();
+                                })),
+                        )
+                        .child(self.hold(
+                            "dns-override",
+                            Switch::new("dns-override")
+                                .checked(dns_on)
+                                .disabled(dns_locked)
+                                .on_change(cx.listener(|this, on, _, cx| {
+                                    if *on {
+                                        this.request(
+                                            "dns-override",
+                                            Cmd::SetDnsOverride {
+                                                enabled: true,
+                                                confirmation: String::new(),
+                                            },
+                                        );
+                                    } else {
+                                        this.marks.remove("dns-confirm");
+                                        this.request(
+                                            "dns-override",
+                                            Cmd::SetDnsOverride {
+                                                enabled: false,
+                                                confirmation: String::new(),
+                                            },
+                                        );
+                                    }
+                                    cx.notify();
+                                })),
+                        )),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .px(px(10.))
+                        .pb(px(4.))
+                        .text_xs()
+                        .text_color(muted(cx))
+                        .whitespace_normal()
+                        .child(self.say(
+                            "DNS 覆写开关按订阅独立保存，仅对对应订阅生效。",
+                            "DNS override is saved separately for each profile.",
+                        )),
+                )
+                .child(setting_row(
+                    "IPv6",
+                    self.hold(
+                        "ipv6",
+                        Switch::new("ipv6")
+                            .checked(verge.ipv6)
+                            .disabled(self.busy("ipv6"))
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.request("ipv6", Cmd::SetIpv6(*on));
+                                cx.notify();
+                            })),
+                    ),
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("统一延迟", "Unified Delay"),
+                    self.hold(
+                        "unified-delay",
+                        Switch::new("unified-delay")
+                            .checked(verge.unified_delay)
+                            .disabled(self.busy("unified-delay"))
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.request(
+                                    "unified-delay",
+                                    Cmd::PatchClashBool {
+                                        key: "unified-delay".into(),
+                                        on: *on,
+                                    },
+                                );
+                                cx.notify();
+                            })),
+                    ),
+                    cx,
+                ))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(muted(cx))
+                                        .child(self.say("日志等级", "Log Level")),
+                                )
+                                .when(self.busy_prefix("log:"), |row| {
+                                    row.child(crate::widgets::spin())
+                                }),
+                        )
+                        .child(segmented_tabs(
+                            "clash-log-level",
+                            vec![
+                                "Debug".into(),
+                                "Info".into(),
+                                "Warn".into(),
+                                "Error".into(),
+                                "Silent".into(),
+                            ],
+                            log_idx,
+                            cx.listener(|this, idx: &usize, _, cx| {
+                                const LEVELS: [&str; 5] =
+                                    ["debug", "info", "warning", "error", "silent"];
+                                if let Some(&level) = LEVELS.get(*idx) {
+                                    this.request(
+                                        format!("log:{level}"),
+                                        Cmd::SetLogLevel(level.to_string()),
+                                    );
+                                    cx.notify();
+                                }
+                            }),
+                        )),
+                )
+                .child(row_divider(cx))
+                .child(self.link_row(
+                    cx,
+                    "ports",
+                    self.say("端口设置", "Port Config"),
+                    format!(":{}", verge.mixed_port),
+                ))
+                .child(self.link_row(
+                    cx,
+                    "controller",
+                    self.say("外部控制器", "External Controller"),
+                    controller_hint,
+                ))
+                .child(self.link_row(
+                    cx,
+                    "web",
+                    self.say("网页界面", "Web UI"),
+                    web_hint,
+                ))
+                .child(self.link_row(
+                    cx,
+                    "core",
+                    self.say("Clash 内核", "Clash Core"),
+                    verge.clash_core.clone(),
+                ))
+                .child(self.link_row(
+                    cx,
+                    "iface",
+                    self.say("网络接口", "Network Interfaces"),
+                    iface_hint,
+                ))
+                .child(setting_row(
+                    self.say("更新地理数据", "Update Geo Data"),
+                    Button::new("update-geo")
+                        .loading(self.busy("geo"))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::RefreshCw)
+                        .label(self.say("更新", "Update"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request("geo", Cmd::UpdateGeo);
+                            cx.notify();
+                        })),
+                    cx,
+                ))
+                .child(self.link_row(
+                    cx,
+                    "tunnels",
+                    self.say("流量隧道", "Tunnels"),
+                    tunnels_hint,
+                )),
+        );
+
+        self.highlight_wrap("clash", card, cx)
+    }
+
+    fn verge_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let verge = self.snap.verge.clone();
+        let lang_idx = if self.en() { 1 } else { 0 };
+        let theme_idx = match verge.theme_mode.as_str() {
+            "light" => 0,
+            "dark" => 1,
+            _ => 2,
+        };
+        let theme_hint = if verge.theme.primary_color.trim().is_empty() {
+            self.say("默认", "Default").to_string()
+        } else {
+            verge.theme.primary_color.clone()
+        };
+        let lite_hint = if verge.auto_lightweight {
+            if self.en() {
+                format!("{} min", verge.lightweight_minutes)
+            } else {
+                format!("{} 分钟", verge.lightweight_minutes)
+            }
+        } else {
+            self.say("已关闭", "Off").to_string()
+        };
+        let hotkey_hint = if verge.hotkeys.is_empty() {
+            self.say("未设置", "None").to_string()
+        } else {
+            format!("{}", verge.hotkeys.len())
+        };
+
+        let card = section_card_icon(
+            cx,
+            IconName::SlidersHorizontal,
+            rgb(0x8B5CF6).into(),
+            self.say("Verge 基础设置", "Verge Basic"),
+            v_flex()
+                .gap_1()
+                .pb(px(4.))
+                .child(setting_row(
+                    self.say("语言", "Language"),
+                    segmented_tabs(
+                        "verge-lang-tabs",
+                        vec!["中文".into(), "English".into()],
+                        lang_idx,
+                        cx.listener(|this, idx: &usize, _, cx| {
+                            let lang = if *idx == 1 { "en" } else { "zh" };
+                            this.send(Cmd::SetLanguage(lang.to_string()));
+                            cx.notify();
+                        }),
+                    ),
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("主题模式", "Theme Mode"),
+                    segmented_tabs(
+                        "verge-theme-tabs",
+                        vec![
+                            SharedString::from(self.say("浅色", "Light").to_string()),
+                            SharedString::from(self.say("深色", "Dark").to_string()),
+                            SharedString::from(self.say("跟随系统", "System").to_string()),
+                        ],
+                        theme_idx,
+                        cx.listener(|this, idx: &usize, _, cx| {
+                            let mode = match *idx {
+                                0 => "light",
+                                1 => "dark",
+                                _ => "system",
+                            };
+                            this.send(Cmd::SetTheme(mode.to_string()));
+                            cx.notify();
+                        }),
+                    ),
+                    cx,
+                ))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .py(px(4.))
+                        .child(
+                            div()
+                                .px(px(10.))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(muted(cx))
+                                .child(self.say("托盘点击事件", "Tray Click Event")),
+                        )
+                        .child(self.text_choices(
+                            cx,
+                            "tray_event",
+                            &verge.tray_event,
+                            &[
+                                ("tray-main", "显示主窗口", "Main Window", "main_window"),
+                                ("tray-menu", "显示托盘菜单", "Tray Menu", "tray_menu"),
+                                ("tray-proxy", "系统代理", "System Proxy", "system_proxy"),
+                                ("tray-tun", "虚拟网卡", "TUN Mode", "tun_mode"),
+                                ("tray-none", "停用", "Disable", "disable"),
+                            ],
+                        )),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .py(px(4.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px(px(10.))
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(muted(cx))
+                                        .child(self.say("复制环境变量", "Copy Env Type")),
+                                )
+                                .child(
+                                    Button::new("copy-env")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Copy)
+                                        .label(self.say("复制", "Copy"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let text = this.clash_env_text();
+                                            this.copy_text(cx, &text);
+                                        })),
+                                ),
+                        )
+                        .child(self.text_choices(
+                            cx,
+                            "env_type",
+                            &verge.env_type,
+                            &[
+                                ("env-bash", "bash", "bash", "bash"),
+                                ("env-cmd", "cmd", "cmd", "cmd"),
+                                ("env-ps", "powershell", "powershell", "powershell"),
+                                ("env-nu", "nushell", "nushell", "nushell"),
+                                ("env-fish", "fish", "fish", "fish"),
+                            ],
+                        )),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .py(px(4.))
+                        .child(
+                            div()
+                                .px(px(10.))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(muted(cx))
+                                .child(self.say("启动页", "Start Page")),
+                        )
+                        .child(self.text_choices(
+                            cx,
+                            "start_page",
+                            &verge.start_page,
+                            &[
+                                ("page-home", "首页", "Home", "/"),
+                                ("page-proxy", "代理", "Proxies", "/proxies"),
+                                ("page-profile", "订阅", "Profiles", "/profile"),
+                                ("page-conn", "连接", "Connections", "/connections"),
+                                ("page-rules", "规则", "Rules", "/rules"),
+                                ("page-logs", "日志", "Logs", "/logs"),
+                                ("page-test", "测试", "Tests", "/unlock"),
+                                ("page-set", "设置", "Settings", "/settings"),
+                            ],
+                        )),
+                )
+                .child(setting_row(
+                    self.say("启动脚本", "Startup Script"),
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .max_w(px(160.))
+                                .text_xs()
+                                .text_ellipsis()
+                                .text_color(muted(cx))
+                                .child(if verge.startup_script.is_empty() {
+                                    self.say("未设置", "Not set").to_string()
+                                } else {
+                                    verge.startup_script.clone()
+                                }),
+                        )
+                        .child(
+                            Button::new("browse-script")
+                                .xsmall()
+                                .ghost()
+                                .label(self.say("浏览", "Browse"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(path) = crate::bridge::pick_file(
+                                        this.say("选择启动脚本", "Choose startup script"),
+                                    ) {
+                                        this.send(Cmd::PatchVergeText {
+                                            key: "startup_script".into(),
+                                            value: path,
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("clear-script")
+                                .xsmall()
+                                .ghost()
+                                .disabled(verge.startup_script.is_empty())
+                                .label(self.say("清除", "Clear"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.send(Cmd::PatchVergeText {
+                                        key: "startup_script".into(),
+                                        value: String::new(),
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                    cx,
+                ))
+                .child(row_divider(cx))
+                .child(self.link_row(
+                    cx,
+                    "theme",
+                    self.say("主题定制", "Theme Customization"),
+                    theme_hint,
+                ))
+                .child(self.link_row(
+                    cx,
+                    "lite",
+                    self.say("轻量模式设置", "Lite Mode Settings"),
+                    lite_hint,
+                ))
+                .child(self.link_row(
+                    cx,
+                    "layout",
+                    self.say("界面设置", "Layout Settings"),
+                    "",
+                ))
+                .child(self.link_row(
+                    cx,
+                    "misc",
+                    self.say("杂项设置", "Misc Settings"),
+                    "",
+                ))
+                .child(self.link_row(
+                    cx,
+                    "hotkey",
+                    self.say("热键设置", "Hotkey Settings"),
+                    hotkey_hint,
+                )),
+        );
+
+        self.highlight_wrap("basic", card, cx)
+    }
+
+    fn text_choices(
+        &self,
+        cx: &Context<Self>,
+        key: &str,
+        current: &str,
+        items: &[(&str, &str, &str, &str)],
+    ) -> AnyElement {
+        let key = key.to_string();
+        let current = current.to_string();
+        h_flex()
+            .px(px(10.))
+            .gap_1()
+            .flex_wrap()
+            .children(items.iter().map(|(id, zh, en, value)| {
+                let selected = current == *value;
+                let value = (*value).to_string();
+                let key = key.clone();
+                let label = self.say(zh, en).to_string();
+                let mut button = Button::new(SharedString::from((*id).to_string()))
+                    .xsmall()
+                    .label(label);
+                button = if selected { button.primary() } else { button.ghost() };
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.send(Cmd::PatchVergeText {
+                        key: key.clone(),
+                        value: value.clone(),
+                    });
+                    cx.notify();
+                }))
+            }))
+            .into_any_element()
+    }
+
+    fn number_choices(
+        &self,
+        cx: &Context<Self>,
+        key: &str,
+        current: u64,
+        items: &[(&str, &str, &str, i64)],
+    ) -> AnyElement {
+        let key = key.to_string();
+        h_flex()
+            .px(px(10.))
+            .gap_1()
+            .flex_wrap()
+            .children(items.iter().map(|(id, zh, en, value)| {
+                let selected = current as i64 == *value;
+                let value = *value;
+                let key = key.clone();
+                let label = self.say(zh, en).to_string();
+                let mut button = Button::new(SharedString::from((*id).to_string()))
+                    .xsmall()
+                    .label(label);
+                button = if selected { button.primary() } else { button.ghost() };
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.send(Cmd::PatchVergeNumber {
+                        key: key.clone(),
+                        value,
+                    });
+                    cx.notify();
+                }))
+            }))
+            .into_any_element()
+    }
+
+    fn backup_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let core_version = if self.snap.verge.version.is_empty() {
+            "—".to_string()
+        } else {
+            self.snap.verge.version.clone()
+        };
+        let backup_hint = if self.snap.backups.is_empty() {
+            String::new()
+        } else {
+            format!("{}", self.snap.backups.len())
+        };
+
+        let card = section_card_icon(
+            cx,
+            IconName::Wrench,
+            rgb(0xF59E0B).into(),
+            self.say("Verge 高级设置", "Verge Advanced"),
+            v_flex()
+                .gap_1()
+                .pb(px(4.))
+                .child(self.link_row(
+                    cx,
+                    "backup",
+                    self.say("备份与 WebDAV", "Backup & WebDAV"),
+                    backup_hint,
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.send(Cmd::ViewRuntime);
+                                cx.notify();
+                            }),
+                        )
+                        .child(setting_link(
+                            cx,
+                            self.say("查看运行时配置", "View Runtime Config"),
+                            self.say("查看", "View"),
+                        )),
+                )
+                .child(row_divider(cx))
+                .child(setting_row(
+                    self.say("打开配置目录", "Open App Folder"),
+                    self.dir_button("open-app", DirKind::App, cx),
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("打开内核目录", "Open Core Folder"),
+                    self.dir_button("open-core-dir", DirKind::Core, cx),
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("打开日志目录", "Open Logs Folder"),
+                    self.dir_button("open-logs-set", DirKind::Logs, cx),
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("检查更新", "Check Updates"),
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(
+                            Button::new("check-update")
+                                .loading(self.busy("check-update"))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::RefreshCw)
+                                .label(self.say("检查", "Check"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request("check-update", Cmd::CheckUpdate);
+                                    cx.notify();
+                                })),
+                        )
+                        .when(!self.update_url.is_empty(), |row| {
+                            let url = self.update_url.clone();
+                            row.child(
+                                Button::new("open-release")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::ExternalLink)
+                                    .label(self.say("发布页", "Release"))
+                                    .on_click(move |_, _, _| open_url(&url)),
+                            )
+                        })
+                        .when(!self.update_asset.is_empty(), |row| {
+                            row.child(
+                                Button::new("download-update")
+                                    .xsmall()
+                                    .primary()
+                                    .loading(self.update_busy)
+                                    .icon(IconName::Download)
+                                    .label(self.say("下载安装", "Download"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.send(Cmd::DownloadUpdate);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(self.update_busy, |row| {
+                            row.child(
+                                Button::new("cancel-update")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(self.say("取消下载", "Cancel"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.send(Cmd::CancelUpdate);
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("开发者工具", "Developer Tools"),
+                    Button::new("devtools")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Terminal)
+                        .label(self.say("打开", "Open"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toast(true, this.say("日志目录已打开", "Opened the log folder"));
+                            this.send(Cmd::OpenDir(DirKind::Logs));
+                            cx.notify();
+                        })),
+                    cx,
+                ))
+                .child(row_divider(cx))
+                .child(setting_row(
+                    self.say("自动进入轻量模式", "Auto Lightweight Mode"),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("lite-mode")
+                                .xsmall()
+                                .ghost()
+                                .label(self.say("立即进入", "Enter Now"))
+                                .on_click(|_, _, _| crate::tray::enter_lightweight()),
+                        )
+                        .child(
+                            Switch::new("lite-auto")
+                                .checked(self.snap.verge.auto_lightweight)
+                                .on_change(cx.listener(|this, on, _, cx| {
+                                    this.send(Cmd::PatchVergeBool {
+                                        key: "enable_auto_light_weight_mode".into(),
+                                        on: *on,
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .px(px(10.))
+                        .text_xs()
+                        .text_color(muted(cx))
+                        .child(self.say(
+                            "关闭窗口后延迟进入",
+                            "Auto-enter delay after window closes",
+                        )),
+                )
+                .child(self.number_choices(
+                    cx,
+                    "auto_light_weight_minutes",
+                    self.snap.verge.lightweight_minutes,
+                    &[
+                        ("lite-5", "5 分钟", "5 min", 5),
+                        ("lite-10", "10 分钟", "10 min", 10),
+                        ("lite-30", "30 分钟", "30 min", 30),
+                    ],
+                ))
+                .child(row_divider(cx))
+                .child(setting_row(
+                    self.say("导出诊断信息", "Export Diagnostics"),
+                    Button::new("diag")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Copy)
+                        .label(self.say("导出", "Export"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let text = crate::bridge::diagnostic_text(
+                                this.snap.service_running,
+                                this.snap.core_ok,
+                                &this.snap.core_message,
+                            );
+                            this.copy_text(cx, &text);
+                        })),
+                    cx,
+                ))
+                .child(setting_row(
+                    self.say("版本信息", "Version"),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(proto_badge(format!("v{APP_VERSION} / {core_version}"), cx))
+                        .child(
+                            Button::new("copy-version")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Copy)
+                                .label(self.say("复制", "Copy"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_text(cx, APP_VERSION);
+                                })),
+                        ),
+                    cx,
+                ))
+                .child(row_divider(cx))
+                .child(setting_row(
+                    self.say("退出应用", "Quit App"),
+                    Button::new("quit-app")
+                        .xsmall()
+                        .danger()
+                        .icon(IconName::Power)
+                        .label(self.say("退出", "Quit"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.send(Cmd::Quit);
+                            cx.notify();
+                        })),
+                    cx,
+                )),
+        );
+
+        self.highlight_wrap("advanced", card, cx)
+    }
+
+    fn dir_button(&self, id: &str, kind: DirKind, cx: &Context<Self>) -> AnyElement {
+        Button::new(SharedString::from(id.to_string()))
+            .xsmall()
+            .ghost()
+            .icon(IconName::FolderOpen)
+            .label(self.say("打开", "Open"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.send(Cmd::OpenDir(kind));
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn settings_panel_modal(
+        &mut self,
+        window: &mut Window,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (title, icon, color): (&str, IconName, Hsla) = match id {
+            "ports" => (self.say("端口设置", "Port Config"), IconName::Plug, accent(cx)),
+            "dns" => (self.say("DNS 配置", "DNS Settings"), IconName::Globe, info_color()),
+            "controller" => (
+                self.say("外部控制器与 CORS", "External Controller & CORS"),
+                IconName::Terminal,
+                rgb(0x8B5CF6).into(),
+            ),
+            "web" => (self.say("网页界面", "Web UI"), IconName::ExternalLink, info_color()),
+            "core" => (self.say("Clash 内核", "Clash Core"), IconName::Cpu, accent(cx)),
+            "iface" => (
+                self.say("网络接口", "Network Interfaces"),
+                IconName::Network,
+                success_color(),
+            ),
+            "geo" => (self.say("地理数据", "Geo Data"), IconName::Globe, success_color()),
+            "tunnels" => (
+                self.say("流量隧道", "Tunnels"),
+                IconName::Cable,
+                rgb(0x06B6D4).into(),
+            ),
+            "theme" => (
+                self.say("主题定制", "Theme Customization"),
+                IconName::Palette,
+                rgb(0xEC4899).into(),
+            ),
+            "layout" => (
+                self.say("界面设置", "Layout Settings"),
+                IconName::LayoutGrid,
+                rgb(0x8B5CF6).into(),
+            ),
+            "misc" => (
+                self.say("杂项设置", "Misc Settings"),
+                IconName::SlidersHorizontal,
+                warning_color(),
+            ),
+            "hotkey" => (
+                self.say("热键设置", "Hotkey Settings"),
+                IconName::Keyboard,
+                rgb(0x6366F1).into(),
+            ),
+            "backup" => (
+                self.say("备份与 WebDAV", "Backup & WebDAV"),
+                IconName::DatabaseBackup,
+                warning_color(),
+            ),
+            "lite" => (
+                self.say("轻量模式设置", "Lite Mode Settings"),
+                IconName::Feather,
+                success_color(),
+            ),
+            _ => ("", IconName::Settings, accent(cx)),
+        };
+
+        let inner: AnyElement = match id {
+            "ports" => self.ports_panel(cx),
+            "controller" => self.controller_panel(cx),
+            "iface" => self.iface_panel(cx),
+            "web" => self.web_panel(cx),
+            "dns" => self.dns_panel(window, cx),
+            "core" => self.core_panel(cx),
+            "geo" => v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(10.))
+                        .bg(well_bg(cx))
+                        .border_1()
+                        .border_color(line(cx))
+                        .text_sm()
+                        .text_color(muted(cx))
+                        .whitespace_normal()
+                        .child(self.say(
+                            "向内核请求更新 GeoIP 与 GeoSite 地理数据库文件。",
+                            "Ask the core to download and reload GeoIP & GeoSite databases.",
+                        )),
+                )
+                .child(
+                    h_flex().justify_end().child(
+                        Button::new("reload-geo")
+                            .loading(self.busy("geo"))
+                            .small()
+                            .primary()
+                            .icon(IconName::RefreshCw)
+                            .label(self.say("更新地理数据", "Update Geo Data"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request("geo", Cmd::UpdateGeo);
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .into_any_element(),
+            "tunnels" => self.tunnels_panel(cx),
+            "theme" => self.theme_panel(window, cx),
+            "layout" => self.layout_panel(cx),
+            "misc" => self.misc_panel(cx),
+            "hotkey" => self.hotkey_panel(cx),
+            "backup" => self.backup_panel(cx),
+            "lite" => self.lite_panel(cx),
+            _ => div().into_any_element(),
+        };
+
+        let footer = Some(
+            Button::new("close-panel")
+                .primary()
+                .small()
+                .label(self.say("完成", "Done"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_mark("settings-panel", "");
+                    this.set_mark("hotkey-rec", "0");
+                    cx.notify();
+                }))
+                .into_any_element(),
+        );
+
+        let on_close = cx.listener(|this, _: &(), _, cx| {
+            this.set_mark("settings-panel", "");
+            this.set_mark("hotkey-rec", "0");
+            cx.notify();
+        });
+
+        modal_shell(
+            "settings-sub",
+            560.0,
+            520.0,
+            title,
+            Some((icon, color)),
+            move |window, cx| on_close(&(), window, cx),
+            inner,
+            footer,
+            cx,
+        )
+    }
+
+    fn layout_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let verge = self.snap.verge.clone();
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(panel_group(
+                cx,
+                self.say("导航与显示", "Navigation & Display"),
+                v_flex()
+                    .gap_1()
+                    .child(setting_row(
+                        self.say("收起侧边导航栏", "Collapse Navigation Bar"),
+                        Switch::new("collapse-nav")
+                            .checked(verge.collapse_navbar)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::SetCollapse(*on));
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("流量图", "Traffic Graph"),
+                        Switch::new("traffic-graph")
+                            .checked(verge.traffic_graph)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::SetTrafficGraph(*on));
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("内存占用", "Memory Usage"),
+                        Switch::new("mem-usage")
+                            .checked(verge.enable_memory)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_memory_usage".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("代理组图标", "Proxy Group Icons"),
+                        Switch::new("group-icon")
+                            .checked(verge.enable_group_icon)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_group_icon".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("失焦暂停流量动画", "Pause Traffic Graph When Blurred"),
+                        Switch::new("pause-graph")
+                            .checked(verge.pause_traffic_on_blur)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "pause_render_traffic_stats_on_blur".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("悬停字母导航", "Hover Letter Navigator"),
+                        Switch::new("hover-nav")
+                            .checked(verge.hover_navigator)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_hover_jump_navigator".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(field_label(cx, self.say("悬浮跳转导航延迟 (ms)", "Navigator Delay (ms)")))
+                    .child(self.number_choices(
+                        cx,
+                        "hover_jump_navigator_delay",
+                        verge.hover_navigator_delay,
+                        &[
+                            ("delay-150", "150 ms", "150 ms", 150),
+                            ("delay-280", "280 ms", "280 ms", 280),
+                            ("delay-500", "500 ms", "500 ms", 500),
+                        ],
+                    ))
+                    .child(field_label(cx, self.say("菜单图标风格", "Menu Icon Style")))
+                    .child(self.text_choices(
+                        cx,
+                        "menu_icon",
+                        &verge.menu_icon,
+                        &[
+                            ("icon-mono", "单色", "Monochrome", "monochrome"),
+                            ("icon-color", "彩色", "Colorful", "colorful"),
+                            ("icon-off", "关闭", "Hidden", "disable"),
+                        ],
+                    ))
+                    .child(field_label(cx, self.say("通知位置", "Toast Position")))
+                    .child(self.text_choices(
+                        cx,
+                        "notice_position",
+                        &verge.notice_position,
+                        &[
+                            ("notice-tr", "右上", "Top Right", "top-right"),
+                            ("notice-br", "右下", "Bottom Right", "bottom-right"),
+                            ("notice-tl", "左上", "Top Left", "top-left"),
+                            ("notice-bl", "左下", "Bottom Left", "bottom-left"),
+                        ],
+                    ))
+                    .child(field_label(cx, self.say("代理组工具位置", "Proxy Group Tools Position")))
+                    .child(self.text_choices(
+                        cx,
+                        "proxy_group_tools_position",
+                        if verge.proxy_tools_left { "left" } else { "right" },
+                        &[
+                            ("tools-right", "右侧", "Right", "right"),
+                            ("tools-left", "左侧", "Left", "left"),
+                        ],
+                    )),
+            ))
+            .child(panel_group(
+                cx,
+                self.say("托盘与菜单", "Tray & Menu"),
+                v_flex()
+                    .gap_1()
+                    .child(setting_row(
+                        self.say("托盘网速", "Tray Speed"),
+                        Switch::new("tray-speed")
+                            .checked(verge.enable_tray_speed)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_tray_speed".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("托盘图标", "Tray Icon"),
+                        Switch::new("tray-icon")
+                            .checked(verge.enable_tray_icon)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_tray_icon".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(field_label(cx, self.say("托盘代理组显示", "Tray Proxy Groups Display")))
+                    .child(self.text_choices(
+                        cx,
+                        "tray_proxy_groups_display_mode",
+                        &verge.tray_groups_mode,
+                        &[
+                            ("tray-g-default", "子菜单", "Submenu", "default"),
+                            ("tray-g-inline", "一级菜单", "Inline", "inline"),
+                            ("tray-g-off", "关闭", "Hidden", "disable"),
+                        ],
+                    ))
+                    .child(setting_row(
+                        self.say("出站模式显示在一级菜单", "Show Outbound Modes Inline"),
+                        Switch::new("tray-inline-mode")
+                            .checked(verge.tray_inline_outbound)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "tray_inline_outbound_modes".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(self.tray_icon_button(
+                        cx,
+                        "common",
+                        "常规托盘图标",
+                        "Normal Tray Icon",
+                        verge.common_tray_icon,
+                    ))
+                    .child(self.tray_icon_button(
+                        cx,
+                        "sysproxy",
+                        "系统代理托盘图标",
+                        "System Proxy Tray Icon",
+                        verge.sysproxy_tray_icon,
+                    ))
+                    .child(self.tray_icon_button(
+                        cx,
+                        "tun",
+                        "TUN 模式托盘图标",
+                        "TUN Mode Tray Icon",
+                        verge.tun_tray_icon,
+                    )),
+            ))
+            .into_any_element()
+    }
+
+    fn misc_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let verge = self.snap.verge.clone();
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(panel_group(
+                cx,
+                self.say("通用与日志", "General & Logging"),
+                v_flex()
+                    .gap_1()
+                    .child(setting_row(
+                        self.say("自动检查更新", "Auto Check Updates"),
+                        Switch::new("auto-update")
+                            .checked(verge.auto_check_update)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::SetAutoCheckUpdate(*on));
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("切换节点时关闭连接", "Close Connections on Switch"),
+                        Switch::new("auto-close")
+                            .checked(verge.auto_close_connection)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "auto_close_connection".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("内置扩展脚本", "Builtin Enhancement"),
+                        Switch::new("builtin-enhanced")
+                            .checked(verge.enable_builtin_enhanced)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_builtin_enhanced".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(field_label(cx, self.say("应用日志等级", "App Log Level")))
+                    .child(self.text_choices(
+                        cx,
+                        "app_log_level",
+                        &verge.app_log_level,
+                        &[
+                            ("log-silent", "silent", "silent", "silent"),
+                            ("log-error", "error", "error", "error"),
+                            ("log-warn", "warn", "warn", "warn"),
+                            ("log-info", "info", "info", "info"),
+                            ("log-debug", "debug", "debug", "debug"),
+                            ("log-trace", "trace", "trace", "trace"),
+                        ],
+                    ))
+                    .child(field_label(cx, self.say("日志大小上限", "Log Size Limit")))
+                    .child(self.number_choices(
+                        cx,
+                        "app_log_max_size",
+                        verge.app_log_max_size,
+                        &[
+                            ("log-64", "64 KiB", "64 KiB", 64),
+                            ("log-128", "128 KiB", "128 KiB", 128),
+                            ("log-256", "256 KiB", "256 KiB", 256),
+                            ("log-512", "512 KiB", "512 KiB", 512),
+                        ],
+                    ))
+                    .child(field_label(cx, self.say("日志文件数量", "Log File Count")))
+                    .child(self.number_choices(
+                        cx,
+                        "app_log_max_count",
+                        verge.app_log_max_count,
+                        &[
+                            ("logn-4", "4", "4", 4),
+                            ("logn-8", "8", "8", 8),
+                            ("logn-16", "16", "16", 16),
+                        ],
+                    ))
+                    .child(field_label(cx, self.say("自动清理日志", "Auto Log Cleanup")))
+                    .child(self.number_choices(
+                        cx,
+                        "auto_log_clean",
+                        verge.auto_log_clean as u64,
+                        &[
+                            ("clean-0", "不清理", "Never", 0),
+                            ("clean-1", "1 天", "1 Day", 1),
+                            ("clean-7", "7 天", "7 Days", 2),
+                            ("clean-30", "30 天", "30 Days", 3),
+                            ("clean-90", "90 天", "90 Days", 4),
+                        ],
+                    )),
+            ))
+            .child(panel_group(
+                cx,
+                self.say("代理与延迟测试", "Proxy & Latency Test"),
+                v_flex()
+                    .gap_2()
+                    .child(field_label(cx, self.say("代理列数", "Proxy Layout Columns")))
+                    .child(self.number_choices(
+                        cx,
+                        "proxy_layout_column",
+                        if verge.proxy_layout_column == 0 {
+                            6
+                        } else {
+                            verge.proxy_layout_column as u64
+                        },
+                        &[
+                            ("col-auto", "自动", "Auto", 6),
+                            ("col-1", "1", "1", 1),
+                            ("col-2", "2", "2", 2),
+                            ("col-3", "3", "3", 3),
+                            ("col-4", "4", "4", 4),
+                            ("col-5", "5", "5", 5),
+                        ],
+                    ))
+                    .child(setting_row(
+                        self.say("自动检测当前节点延迟", "Auto Delay Detection"),
+                        Switch::new("auto-delay")
+                            .checked(verge.enable_auto_delay)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_auto_delay_detection".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(self.number_choices(
+                        cx,
+                        "auto_delay_detection_interval_minutes",
+                        verge.auto_delay_minutes,
+                        &[
+                            ("delay-m-5", "5 分钟", "5 min", 5),
+                            ("delay-m-10", "10 分钟", "10 min", 10),
+                            ("delay-m-30", "30 分钟", "30 min", 30),
+                        ],
+                    ))
+                    .child(field_label(cx, self.say("延迟测试超时", "Latency Timeout")))
+                    .child(self.number_choices(
+                        cx,
+                        "default_latency_timeout",
+                        verge.latency_timeout,
+                        &[
+                            ("lat-3", "3 秒", "3s", 3000),
+                            ("lat-5", "5 秒", "5s", 5000),
+                            ("lat-10", "10 秒", "10s", 10000),
+                        ],
+                    ))
+                    .child(field_label(cx, self.say("延迟测试链接", "Default Latency Test URL")))
+                    .child(
+                        h_flex()
+                            .px(px(10.))
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.latency_input).small()))
+                            .child(
+                                Button::new("save-latency")
+                                    .loading(self.busy("latency-url"))
+                                    .small()
+                                    .primary()
+                                    .label(self.say("保存", "Save"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request(
+                                            "latency-url",
+                                            Cmd::SetLatencyUrl(
+                                                this.latency_input.read(cx).value().to_string(),
+                                            ),
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            ))
+            .child(panel_group(
+                cx,
+                self.say("系统代理与守卫", "System Proxy & Guard"),
+                v_flex()
+                    .gap_2()
+                    .child(setting_row(
+                        self.say("代理守卫", "Proxy Guard"),
+                        Switch::new("proxy-guard")
+                            .checked(verge.enable_proxy_guard)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_proxy_guard".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(field_label(cx, self.say("守卫间隔", "Guard Interval")))
+                    .child(self.number_choices(
+                        cx,
+                        "proxy_guard_duration",
+                        verge.proxy_guard_duration,
+                        &[
+                            ("guard-30", "30 秒", "30s", 30),
+                            ("guard-60", "60 秒", "60s", 60),
+                            ("guard-300", "5 分钟", "5 min", 300),
+                        ],
+                    ))
+                    .child(setting_row(
+                        self.say("始终使用默认绕过", "Always Use Default Bypass"),
+                        Switch::new("default-bypass")
+                            .checked(verge.use_default_bypass)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "use_default_bypass".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("验证代理绕过格式", "Validate Bypass Format"),
+                        Switch::new("bypass-check")
+                            .checked(verge.enable_bypass_check)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_bypass_check".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("PAC 模式", "PAC Mode"),
+                        Switch::new("pac-mode")
+                            .checked(verge.proxy_auto_config)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "proxy_auto_config".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(field_label(cx, self.say("系统代理绕过", "Proxy Bypass")))
+                    .child(
+                        h_flex()
+                            .px(px(10.))
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.bypass_input).small()))
+                            .child(
+                                Button::new("save-bypass")
+                                    .loading(self.busy("bypass"))
+                                    .small()
+                                    .primary()
+                                    .label(self.say("保存", "Save"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request(
+                                            "bypass",
+                                            Cmd::SetBypass(
+                                                this.bypass_input.read(cx).value().to_string(),
+                                            ),
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(field_label(cx, self.say("代理主机", "Proxy Host")))
+                    .child(
+                        h_flex()
+                            .px(px(10.))
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.host_input).small()))
+                            .child(
+                                Button::new("save-host")
+                                    .small()
+                                    .primary()
+                                    .label(self.say("保存", "Save"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.send(Cmd::PatchVergeText {
+                                            key: "proxy_host".into(),
+                                            value: this.host_input.read(cx).value().to_string(),
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            ))
+            .into_any_element()
+    }
+
+    fn backup_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let verge = self.snap.verge.clone();
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(panel_group(
+                cx,
+                self.say("自动备份", "Auto Backup"),
+                v_flex()
+                    .gap_1()
+                    .child(setting_row(
+                        self.say("定时备份", "Scheduled Backup"),
+                        Switch::new("auto-backup")
+                            .checked(verge.auto_backup)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_auto_backup_schedule".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("变更时备份", "Backup on Change"),
+                        Switch::new("backup-change")
+                            .checked(verge.auto_backup_on_change)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "auto_backup_on_change".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(field_label(cx, self.say("备份间隔", "Backup Interval")))
+                    .child(self.number_choices(
+                        cx,
+                        "auto_backup_interval_hours",
+                        verge.auto_backup_hours,
+                        &[
+                            ("bak-12", "12 小时", "12 Hours", 12),
+                            ("bak-24", "24 小时", "24 Hours", 24),
+                            ("bak-72", "72 小时", "72 Hours", 72),
+                        ],
+                    )),
+            ))
+            .child(panel_group(
+                cx,
+                self.say("WebDAV 配置", "WebDAV Configuration"),
+                v_flex()
+                    .px(px(10.))
+                    .gap_2()
+                    .child(Input::new(&self.webdav_url).small())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.webdav_user).small()))
+                            .child(div().flex_1().child(Input::new(&self.webdav_pass).small())),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Button::new("save-webdav")
+                                    .loading(self.busy("webdav"))
+                                    .small()
+                                    .primary()
+                                    .label(self.say("保存 WebDAV", "Save WebDAV"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request(
+                                            "webdav",
+                                            Cmd::SaveWebdav {
+                                                url: this.webdav_url.read(cx).value().to_string(),
+                                                user: this.webdav_user.read(cx).value().to_string(),
+                                                pass: this.webdav_pass.read(cx).value().to_string(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("webdav-upload")
+                                    .loading(self.busy("webdav-upload"))
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::CloudUpload)
+                                    .label(self.say("上传", "Upload"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request("webdav-upload", Cmd::UploadWebdav);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("webdav-list")
+                                    .loading(self.busy("webdav-list"))
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::RefreshCw)
+                                    .label(self.say("刷新列表", "Refresh"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request("webdav-list", Cmd::ListWebdav);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            ))
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Button::new("dns-keep").small().ghost().label(self.say("保持关闭", "Keep off")).on_click(cx.listener(|this, _, _, cx| {
-                        this.marks.remove("dns-confirm");
-                        cx.notify();
-                    })))
-                    .child(Button::new("dns-anyway").small().primary().loading(self.busy("dns-override")).label(self.say("仍然开启", "Turn on anyway")).on_click(cx.listener(move |this, _, _, cx| {
-                        this.request("dns-override", Cmd::SetDnsOverride { enabled: true, confirmation: confirm.clone() });
-                        cx.notify();
-                    }))),
+                    .flex_wrap()
+                    .child(
+                        Button::new("create-backup")
+                            .loading(self.busy("backup"))
+                            .primary()
+                            .small()
+                            .icon(IconName::DatabaseBackup)
+                            .label(self.say("创建本地备份", "Create Local Backup"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request("backup", Cmd::CreateBackup);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("import-backup")
+                            .loading(self.busy("backup-import"))
+                            .small()
+                            .ghost()
+                            .icon(IconName::Download)
+                            .label(self.say("导入备份", "Import Backup"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(path) = crate::bridge::pick_file(
+                                    this.say("导入备份", "Import backup"),
+                                ) {
+                                    this.request("backup-import", Cmd::ImportBackup(path));
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(panel_group(
+                cx,
+                self.say("WebDAV 备份记录", "WebDAV Backups"),
+                if self.webdav_files.is_empty() {
+                    div()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_xs()
+                        .text_color(muted(cx))
+                        .child(self.say("还没有 WebDAV 备份", "No WebDAV backups"))
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .gap_1()
+                        .children(self.webdav_files.clone().into_iter().map(|name| {
+                            let restore = name.clone();
+                            let delete = name.clone();
+                            h_flex()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .hover(|s| s.bg(hover_bg(cx)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_xs()
+                                        .text_color(ink(cx))
+                                        .text_ellipsis()
+                                        .child(name),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "webdav-restore-{restore}"
+                                            )))
+                                            .loading(self.busy(&format!("webdav:{restore}")))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(self.say("恢复", "Restore"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.request(
+                                                    format!("webdav:{restore}"),
+                                                    Cmd::RestoreWebdav(restore.clone()),
+                                                );
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "webdav-del-{delete}"
+                                            )))
+                                            .loading(self.busy(&format!("webdav-del:{delete}")))
+                                            .xsmall()
+                                            .danger()
+                                            .icon(IconName::Trash)
+                                            .tooltip(self.say("删除", "Delete"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.request(
+                                                    format!("webdav-del:{delete}"),
+                                                    Cmd::DeleteWebdav(delete.clone()),
+                                                );
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                        }))
+                        .into_any_element()
+                },
+            ))
+            .child(panel_group(
+                cx,
+                self.say("本地备份记录", "Local Backups"),
+                if self.snap.backups.is_empty() {
+                    div()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_xs()
+                        .text_color(muted(cx))
+                        .child(self.say("还没有本地备份", "No local backups"))
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .gap_1()
+                        .children(self.snap.backups.clone().into_iter().map(|name| {
+                            let restore = name.clone();
+                            let delete = name.clone();
+                            h_flex()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .hover(|s| s.bg(hover_bg(cx)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_xs()
+                                        .text_color(ink(cx))
+                                        .text_ellipsis()
+                                        .child(name),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .when(restore.to_ascii_lowercase().ends_with(".zip"), |row| {
+                                            let export_name = restore.clone();
+                                            let job = format!("backup-export:{export_name}");
+                                            row.child(
+                                                Button::new(SharedString::from(job.clone()))
+                                                    .loading(self.busy(&job))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(self.say("导出", "Export"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(dest) = crate::bridge::pick_save(
+                                                            this.say("导出备份", "Export backup"),
+                                                            &export_name,
+                                                        ) {
+                                                            this.request(
+                                                                format!(
+                                                                    "backup-export:{export_name}"
+                                                                ),
+                                                                Cmd::ExportBackup {
+                                                                    name: export_name.clone(),
+                                                                    dest,
+                                                                },
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "restore-{restore}"
+                                            )))
+                                            .loading(self.busy(&format!("backup:{restore}")))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(self.say("恢复", "Restore"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.request(
+                                                    format!("backup:{restore}"),
+                                                    Cmd::RestoreBackup(restore.clone()),
+                                                );
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "backup-del-{delete}"
+                                            )))
+                                            .loading(self.busy(&format!("backup-del:{delete}")))
+                                            .xsmall()
+                                            .danger()
+                                            .icon(IconName::Trash)
+                                            .tooltip(self.say("删除", "Delete"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.request(
+                                                    format!("backup-del:{delete}"),
+                                                    Cmd::DeleteBackup(delete.clone()),
+                                                );
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                        }))
+                        .into_any_element()
+                },
+            ))
+            .into_any_element()
+    }
+
+    fn lite_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let verge = self.snap.verge.clone();
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(panel_group(
+                cx,
+                self.say("轻量模式", "Lightweight Mode"),
+                v_flex()
+                    .gap_2()
+                    .child(setting_row(
+                        self.say("立即进入轻量模式", "Enter Lightweight Mode Now"),
+                        Button::new("lite-enter-now")
+                            .xsmall()
+                            .primary()
+                            .icon(IconName::Feather)
+                            .label(self.say("启用", "Enable"))
+                            .on_click(|_, _, _| crate::tray::enter_lightweight()),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("自动进入轻量模式", "Auto Lightweight Mode"),
+                        Switch::new("lite-auto-switch")
+                            .checked(verge.auto_lightweight)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_auto_light_weight_mode".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .when(verge.auto_lightweight, |this| {
+                        this.child(field_label(
+                            cx,
+                            self.say("自动进入轻量模式延迟", "Auto Enter Delay"),
+                        ))
+                        .child(self.number_choices(
+                            cx,
+                            "auto_light_weight_minutes",
+                            verge.lightweight_minutes,
+                            &[
+                                ("lite-5", "5 分钟", "5 min", 5),
+                                ("lite-10", "10 分钟", "10 min", 10),
+                                ("lite-30", "30 分钟", "30 min", 30),
+                                ("lite-60", "60 分钟", "60 min", 60),
+                            ],
+                        ))
+                        .child(
+                            div()
+                                .mx(px(10.))
+                                .p(px(10.))
+                                .rounded(px(8.))
+                                .bg(info_color().opacity(0.08))
+                                .border_1()
+                                .border_color(info_color().opacity(0.24))
+                                .text_xs()
+                                .text_color(muted(cx))
+                                .whitespace_normal()
+                                .child(if self.en() {
+                                    format!(
+                                        "Lite mode will activate {} minutes after the window closes.",
+                                        verge.lightweight_minutes
+                                    )
+                                } else {
+                                    format!(
+                                        "关闭窗口后，轻量模式将在 {} 分钟后自动激活。",
+                                        verge.lightweight_minutes
+                                    )
+                                }),
+                        )
+                    }),
+            ))
+            .into_any_element()
+    }
+
+    fn ports_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let verge = self.snap.verge.clone();
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(panel_group(
+                cx,
+                format!("{} (:{})", self.say("混合代理端口", "Mixed Port"), verge.mixed_port),
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .child(self.port_row("mixed", &self.port_input.clone(), cx)),
+            ))
+            .child(panel_group(
+                cx,
+                self.say("独立协议端口", "Protocol Ports"),
+                v_flex()
+                    .gap_2()
+                    .child(setting_row(
+                        self.say("SOCKS 代理端口", "SOCKS Port"),
+                        self.hold(
+                            "socks",
+                            Switch::new("socks-on")
+                                .checked(verge.socks_enabled)
+                                .disabled(self.busy("socks"))
+                                .on_change(cx.listener(|this, on, _, cx| {
+                                    let port = read_port(&this.socks_input.read(cx).value().to_string())
+                                        .unwrap_or(this.snap.verge.socks_port);
+                                    this.request("socks", Cmd::SetSocks { port, enabled: *on });
+                                    cx.notify();
+                                })),
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .child(self.port_row("socks", &self.socks_input.clone(), cx)),
+                    )
+                    .child(row_divider(cx))
+                    .child(setting_row(
+                        self.say("HTTP(S) 代理端口", "HTTP(S) Port"),
+                        self.hold(
+                            "http",
+                            Switch::new("http-on")
+                                .checked(verge.http_enabled)
+                                .disabled(self.busy("http"))
+                                .on_change(cx.listener(|this, on, _, cx| {
+                                    let port = read_port(&this.http_input.read(cx).value().to_string())
+                                        .unwrap_or(this.snap.verge.http_port);
+                                    this.request("http", Cmd::SetHttp { port, enabled: *on });
+                                    cx.notify();
+                                })),
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .child(self.port_row("http", &self.http_input.clone(), cx)),
+                    )
+                    .when(cfg!(not(windows)), |this| {
+                        this.child(row_divider(cx))
+                            .child(setting_row(
+                                self.say("Redir 透明代理端口", "Redir Port"),
+                                self.hold(
+                                    "redir",
+                                    Switch::new("redir-on")
+                                        .checked(verge.redir_enabled)
+                                        .disabled(self.busy("redir"))
+                                        .on_change(cx.listener(|this, on, _, cx| {
+                                            let port = read_port(
+                                                &this.redir_input.read(cx).value().to_string(),
+                                            )
+                                            .unwrap_or(this.snap.verge.redir_port);
+                                            this.request(
+                                                "redir",
+                                                Cmd::SetRedir { port, enabled: *on },
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .child(self.port_row("redir", &self.redir_input.clone(), cx)),
+                            )
+                    })
+                    .when(cfg!(target_os = "linux"), |this| {
+                        this.child(row_divider(cx))
+                            .child(setting_row(
+                                self.say("Tproxy 透明代理端口", "Tproxy Port"),
+                                self.hold(
+                                    "tproxy",
+                                    Switch::new("tproxy-on")
+                                        .checked(verge.tproxy_enabled)
+                                        .disabled(self.busy("tproxy"))
+                                        .on_change(cx.listener(|this, on, _, cx| {
+                                            let port = read_port(
+                                                &this.tproxy_input.read(cx).value().to_string(),
+                                            )
+                                            .unwrap_or(this.snap.verge.tproxy_port);
+                                            this.request(
+                                                "tproxy",
+                                                Cmd::SetTproxy { port, enabled: *on },
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .child(self.port_row("tproxy", &self.tproxy_input.clone(), cx)),
+                            )
+                    }),
+            ))
+            .into_any_element()
+    }
+
+    fn web_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let saved = self.snap.verge.web_ui_set;
+        let list = if saved {
+            self.snap.verge.web_ui_list.clone()
+        } else {
+            default_web_uis()
+        };
+        let editing = self.mark_text("web-edit");
+        let controller = self.snap.verge.controller.clone();
+        let secret = self.snap.verge.secret.clone();
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(well_bg(cx))
+                    .border_1()
+                    .border_color(line(cx))
+                    .text_xs()
+                    .text_color(muted(cx))
+                    .child(self.say(
+                        "支持占位符：%host、%port、%secret",
+                        "Supported placeholders: %host, %port, %secret",
+                    )),
+            )
+            .child(panel_group(
+                cx,
+                self.say("仪表盘列表", "Dashboards"),
+                if list.is_empty() {
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .text_xs()
+                        .text_color(muted(cx))
+                        .child(self.say("还没有网页界面", "No dashboards configured"))
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .gap_1()
+                        .children(list.iter().enumerate().map(|(index, item)| {
+                            let url = item.clone();
+                            let controller = controller.clone();
+                            let secret = secret.clone();
+                            let index_edit = index.to_string();
+                            h_flex()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .hover(|s| s.bg(hover_bg(cx)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_xs()
+                                        .text_color(ink(cx))
+                                        .text_ellipsis()
+                                        .child(item.clone()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "web-open-{index}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::ExternalLink)
+                                            .tooltip(self.say("打开", "Open"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                match expand_web_ui(
+                                                    &url,
+                                                    &controller,
+                                                    &secret,
+                                                    this.en(),
+                                                ) {
+                                                    Ok(opened) => open_url(&opened),
+                                                    Err(error) => this.toast(false, error),
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "web-edit-{index}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Pencil)
+                                            .tooltip(self.say("编辑", "Edit"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let current = this.web_list(cx);
+                                                if let Some(value) = current.get(index) {
+                                                    set_input(&this.web_input, value, window, cx);
+                                                    this.set_mark("web-edit", index_edit.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "web-del-{index}"
+                                            )))
+                                            .xsmall()
+                                            .danger()
+                                            .icon(IconName::Trash)
+                                            .tooltip(self.say("删除", "Delete"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut lines = this.web_list(cx);
+                                                if index < lines.len() {
+                                                    lines.remove(index);
+                                                }
+                                                this.set_mark("web-edit", "");
+                                                this.send(Cmd::PatchVergeLines {
+                                                    key: "web_ui_list".into(),
+                                                    lines,
+                                                });
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                        }))
+                        .into_any_element()
+                },
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.web_input).small()))
+                    .child(
+                        Button::new("web-add")
+                            .small()
+                            .primary()
+                            .icon(if editing.is_empty() {
+                                IconName::Plus
+                            } else {
+                                IconName::Check
+                            })
+                            .label(if editing.is_empty() {
+                                self.say("添加", "Add")
+                            } else {
+                                self.say("保存", "Save")
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let url = this.web_input.read(cx).value().trim().to_string();
+                                if url.is_empty() {
+                                    this.toast(
+                                        false,
+                                        this.say("请输入网页界面地址", "Enter a dashboard address"),
+                                    );
+                                } else {
+                                    let mut lines = this.web_list(cx);
+                                    let edit = this.mark_text("web-edit");
+                                    if let Ok(index) = edit.parse::<usize>() {
+                                        if index < lines.len() {
+                                            lines[index] = url;
+                                        } else {
+                                            lines.push(url);
+                                        }
+                                    } else if !lines.contains(&url) {
+                                        lines.push(url);
+                                    }
+                                    this.set_mark("web-edit", "");
+                                    set_input(&this.web_input, "", window, cx);
+                                    this.send(Cmd::PatchVergeLines {
+                                        key: "web_ui_list".into(),
+                                        lines,
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    ),
             )
             .into_any_element()
     }
 
-    fn open_panel(&mut self, id: &str, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let id_owned = id.to_string();
-        let label = self.say("打开", "Open");
-        Button::new(SharedString::from(format!("open-{id_owned}")))
-            .xsmall()
-            .ghost()
-            .label(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_mark("settings-panel", id_owned.clone());
-                cx.notify();
-            })).into_any_element()
-    }
-
-    fn system_settings(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let verge = self.snap.verge.clone();
-        let service = if self.snap.service_running {
-            self.say("服务模式", "Service")
-        } else if self.snap.service_installed {
-            self.say("服务已安装但未运行", "Service installed")
+    fn web_list(&self, _cx: &App) -> Vec<String> {
+        if self.snap.verge.web_ui_set {
+            self.snap.verge.web_ui_list.clone()
         } else {
-            self.say("未安装服务", "Service not installed")
-        };
-        section_card(
-            self.say("系统设置", "System"),
-            v_flex()
-                .gap_1()
-                .pb(px(8.))
-                .child(setting_row(
-                    self.say("虚拟网卡模式", "TUN"),
-                    self.hold("tun", Switch::new("set-tun").checked(verge.tun).disabled(self.busy("tun")).on_change(cx.listener(|this, on, _, cx| {
-                        this.request("tun", Cmd::SetTun(*on));
-                        cx.notify();
-                    }))), cx))
-                .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("接管系统所有流量。启用时通常不需要再打开系统代理。", "Takes over all system traffic.")))
-                .child(setting_row(
-                    self.say("系统代理", "System proxy"),
-                    self.hold("sysproxy", Switch::new("set-proxy").checked(verge.system_proxy).disabled(self.busy("sysproxy")).on_change(cx.listener(|this, on, _, cx| {
-                        this.request("sysproxy", Cmd::SetSystemProxy(*on));
-                        cx.notify();
-                    }))), cx))
-                .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("修改操作系统的代理设置。开启失败时，可以在系统设置里手动修改。", "Changes the operating system proxy.")))
-                .child(setting_row(
-                    self.say("开机自启", "Launch at login"),
-                    self.hold("autolaunch", Switch::new("set-launch").checked(verge.auto_launch).disabled(self.busy("autolaunch")).on_change(cx.listener(|this, on, _, cx| {
-                        this.request("autolaunch", Cmd::SetAutoLaunch(*on));
-                        cx.notify();
-                    }))), cx))
-                .child(setting_row(
-                    self.say("静默启动", "Silent start"),
-                    Switch::new("set-silent").checked(verge.silent_start).on_change(cx.listener(|this, on, _, cx| {
-                        this.send(Cmd::SetSilentStart(*on));
-                        cx.notify();
-                    })), cx))
-                .child(setting_row(self.say("运行模式", "Running mode"), div().text_xs().text_color(muted(cx)).child(service), cx))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .px(px(8.))
-                        .py(px(6.))
-                        .child(Button::new("install-service").loading(self.busy("service")).small().primary().label(self.say("安装服务", "Install service")).on_click(cx.listener(|this, _, _, cx| {
-                            this.request("service", Cmd::InstallService);
-                            cx.notify();
-                        })))
-                        .child(Button::new("uninstall-service").loading(self.busy("service")).small().ghost().label(self.say("卸载服务", "Remove service")).on_click(cx.listener(|this, _, _, cx| {
-                            this.request("service", Cmd::UninstallService);
-                            cx.notify();
-                        })))
-                        .child(Button::new("reinstall-service").loading(self.busy("service")).small().ghost().label(self.say("重新安装服务", "Reinstall service")).on_click(cx.listener(|this, _, _, cx| {
-                            this.request("service", Cmd::ReinstallService);
-                            cx.notify();
-                        })))
-                        .child(Button::new("repair-service").loading(self.busy("service")).small().ghost().label(self.say("修复服务", "Repair service")).on_click(cx.listener(|this, _, _, cx| {
-                            this.request("service", Cmd::RepairService);
-                            cx.notify();
-                        })))
-                        .child(Button::new("sidecar-service").loading(self.busy("service")).small().ghost().label(self.say("继续使用 Sidecar", "Continue with Sidecar")).on_click(cx.listener(|this, _, _, cx| {
-                            this.request("service", Cmd::ContinueSidecar);
-                            cx.notify();
-                        }))),
-                ), cx).into_any_element()
+            default_web_uis()
+        }
     }
 
-    fn clash_settings(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let verge = self.snap.verge.clone();
-        let level = verge.log_level.clone();
-        section_card(
-            self.say("Clash 设置", "Clash"),
-            v_flex()
-                .gap_1()
-                .pb(px(8.))
-                .child(setting_row(
-                    self.say("允许局域网连接", "Allow LAN"),
-                    self.hold("allow-lan", Switch::new("allow-lan").checked(verge.allow_lan).disabled(self.busy("allow-lan")).on_change(cx.listener(|this, on, _, cx| {
-                        this.request("allow-lan", Cmd::SetAllowLan(*on));
-                        cx.notify();
-                    }))), cx))
-                .child(setting_row(
-                    self.say("DNS 覆写", "DNS override"),
-                    h_flex().gap_2().items_center().child({
-                        let dns_on = self.snap.profiles.iter().find(|item| item.current).map(|item| verge.dns_request(&item.uid).0).unwrap_or(false);
-                        let locked = self.snap.profiles.iter().all(|item| !item.current) || !self.mark_text("dns-confirm").is_empty();
-                        Switch::new("dns-override").checked(dns_on).disabled(locked).on_change(cx.listener(|this, on, _, cx| {
-                            if *on {
-                                this.request("dns-override", Cmd::SetDnsOverride { enabled: true, confirmation: String::new() });
-                            } else {
-                                this.marks.remove("dns-confirm");
-                                this.request("dns-override", Cmd::SetDnsOverride { enabled: false, confirmation: String::new() });
-                            }
-                            cx.notify();
-                        }))
-                    }).child(self.open_panel("dns", cx)), cx))
-                .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("DNS 覆写开关按订阅独立保存，仅对对应订阅生效。", "DNS override is saved separately for each profile.")))
-                .child(setting_row(
-                    "IPv6",
-                    self.hold("ipv6", Switch::new("ipv6").checked(verge.ipv6).disabled(self.busy("ipv6")).on_change(cx.listener(|this, on, _, cx| {
-                        this.request("ipv6", Cmd::SetIpv6(*on));
-                        cx.notify();
-                    }))), cx))
-                .child(setting_row(
-                    self.say("统一延迟", "Unified delay"),
-                    self.hold("unified-delay", Switch::new("unified-delay").checked(verge.unified_delay).disabled(self.busy("unified-delay")).on_change(cx.listener(|this, on, _, cx| {
-                        this.request("unified-delay", Cmd::PatchClashBool { key: "unified-delay".into(), on: *on });
-                        cx.notify();
-                    }))), cx))
-                .child(div().px(px(8.)).pt(px(6.)).text_xs().text_color(muted(cx)).child(self.say("日志等级", "Log level")))
-                .child(h_flex().px(px(8.)).gap_1().flex_wrap().children(["debug", "info", "warning", "error", "silent"].into_iter().map(|item| {
-                    let selected = level == item;
-                    let item = item.to_string();
-                    let mut button = Button::new(SharedString::from(format!("set-log-{item}"))).xsmall().loading(self.busy(&format!("log:{item}"))).label(item.clone());
-                    button = if selected { button.primary() } else { button.ghost() };
-                    button.on_click(cx.listener(move |this, _, _, cx| {
-                        this.request(format!("log:{item}"), Cmd::SetLogLevel(item.clone()));
-                        cx.notify();
-                    }))
-                })))
-                .child(setting_row(self.say("端口设置", "Ports"), self.open_panel("ports", cx), cx))
-                .child(setting_row(self.say("外部控制器", "External controller"), self.open_panel("controller", cx), cx))
-                .child(setting_row(self.say("网页界面", "Web UI"), self.open_panel("web", cx), cx))
-                .child(setting_row(self.say("Clash 内核", "Clash core"), self.open_panel("core", cx), cx))
-                .child(setting_row(self.say("网络接口", "Network interfaces"), self.open_panel("iface", cx), cx))
-                .child(setting_row(self.say("更新地理数据", "Update Geo Data"), Button::new("update-geo").loading(self.busy("geo")).xsmall().ghost().label(self.say("更新", "Update")).on_click(cx.listener(|this, _, _, cx| {
-                    this.request("geo", Cmd::UpdateGeo);
-                    cx.notify();
-                })), cx))
-                .child(setting_row(self.say("流量隧道", "Tunnels"), self.open_panel("tunnels", cx), cx)), cx).into_any_element()
-    }
-
-    fn verge_settings(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let verge = self.snap.verge.clone();
-        section_card(
-            self.say("Verge 基础设置", "Verge"),
-            v_flex()
-                .gap_2()
-                .pb(px(10.))
-                .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("语言", "Language")))
-                .child(self.choice_row(cx, &[("lang-zh", "中文", "zh", "language", &verge.language), ("lang-en", "English", "en", "language", &verge.language)]))
-                .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("主题", "Theme")))
-                .child(self.theme_row(&verge.theme_mode, cx))
-                .child(setting_row(self.say("主题设置", "Theme"), self.open_panel("theme", cx), cx))
-                .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("托盘点击事件", "Tray click")))
-                .child(self.text_choices(cx, "tray_event", &verge.tray_event, &[
-                    ("tray-main", "显示主窗口", "main_window"),
-                    ("tray-menu", "显示托盘菜单", "tray_menu"),
-                    ("tray-proxy", "系统代理", "system_proxy"),
-                    ("tray-tun", "虚拟网卡", "tun_mode"),
-                    ("tray-none", "停用", "disable"),
-                ]))
-                .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("复制环境变量", "Copy env")))
-                .child(self.text_choices(cx, "env_type", &verge.env_type, &[
-                    ("env-bash", "bash", "bash"),
-                    ("env-cmd", "cmd", "cmd"),
-                    ("env-ps", "powershell", "powershell"),
-                    ("env-nu", "nushell", "nushell"),
-                    ("env-fish", "fish", "fish"),
-                ]))
-                .child(h_flex().px(px(8.)).child(Button::new("copy-env").xsmall().ghost().label(self.say("复制", "Copy")).on_click(cx.listener(|this, _, _, cx| {
-                    let text = this.clash_env_text();
-                    this.copy_text(cx, &text);
-                }))))
-                .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("启动页", "Start page")))
-                .child(self.text_choices(cx, "start_page", &verge.start_page, &[
-                    ("page-home", "首页", "/"),
-                    ("page-proxy", "代理", "/proxies"),
-                    ("page-profile", "订阅", "/profile"),
-                    ("page-conn", "连接", "/connections"),
-                    ("page-rules", "规则", "/rules"),
-                    ("page-logs", "日志", "/logs"),
-                    ("page-test", "测试", "/unlock"),
-                    ("page-set", "设置", "/settings"),
-                ]))
-                .child(setting_row(
-                    self.say("启动脚本", "Startup script"),
-                    h_flex().gap_2().items_center().child(div().text_xs().text_color(muted(cx)).child(if verge.startup_script.is_empty() {
-                        self.say("未设置", "Not set").to_string()
-                    } else {
-                        verge.startup_script.clone()
-                    })).child(Button::new("browse-script").xsmall().ghost().label(self.say("浏览", "Browse")).on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(path) = crate::bridge::pick_file(this.say("选择启动脚本", "Choose startup script")) {
-                            this.send(Cmd::PatchVergeText { key: "startup_script".into(), value: path });
-                        }
-                        cx.notify();
-                    }))).child(Button::new("clear-script").xsmall().ghost().label(self.say("清除", "Clear")).on_click(cx.listener(|this, _, _, cx| {
-                        this.send(Cmd::PatchVergeText { key: "startup_script".into(), value: String::new() });
-                        cx.notify();
-                    }))), cx))
-                .child(setting_row(self.say("轻量模式设置", "Lite mode settings"), self.open_panel("lite", cx), cx))
-                .child(setting_row(self.say("界面设置", "Layout"), self.open_panel("layout", cx), cx))
-                .child(setting_row(self.say("杂项", "Misc"), self.open_panel("misc", cx), cx))
-                .child(setting_row(self.say("热键设置", "Hotkeys"), self.open_panel("hotkey", cx), cx)), cx).into_any_element()
-    }
-
-    fn theme_row(&mut self, current: &str, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let current = current.to_string();
-        h_flex().px(px(8.)).gap_1().flex_wrap().children([("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")].into_iter().map(|(value, label)| {
-            let selected = current == value;
-            let value = value.to_string();
-            let mut button = Button::new(SharedString::from(format!("theme-{value}"))).xsmall().label(self.say(label, value.as_str()));
-            button = if selected { button.primary() } else { button.ghost() };
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                this.send(Cmd::SetTheme(value.clone()));
-                cx.notify();
-            }))
-        })).into_any_element()
-    }
-
-    fn choice_row(&mut self, cx: &mut Context<Self>, items: &[(&str, &str, &str, &str, &str)]) -> gpui_kit::AnyElement {
-        h_flex().px(px(8.)).gap_1().flex_wrap().children(items.iter().map(|(id, label, value, key, current)| {
-            let selected = *current == *value;
-            let value = (*value).to_string();
-            let key = (*key).to_string();
-            let mut button = Button::new(SharedString::from((*id).to_string())).xsmall().label(*label);
-            button = if selected { button.primary() } else { button.ghost() };
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                if key == "language" {
-                    this.send(Cmd::SetLanguage(value.clone()));
-                } else {
-                    this.send(Cmd::PatchVergeText { key: key.clone(), value: value.clone() });
-                }
-                cx.notify();
-            }))
-        })).into_any_element()
-    }
-
-    fn text_choices(&mut self, cx: &mut Context<Self>, key: &str, current: &str, items: &[(&str, &str, &str)]) -> gpui_kit::AnyElement {
-        let key = key.to_string();
-        let current = current.to_string();
-        h_flex().px(px(8.)).gap_1().flex_wrap().children(items.iter().map(|(id, label, value)| {
-            let selected = current == *value;
-            let value = (*value).to_string();
-            let key = key.clone();
-            let mut button = Button::new(SharedString::from((*id).to_string())).xsmall().label(*label);
-            button = if selected { button.primary() } else { button.ghost() };
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                this.send(Cmd::PatchVergeText { key: key.clone(), value: value.clone() });
-                cx.notify();
-            }))
-        })).into_any_element()
-    }
-
-    fn backup_settings(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let version = if self.snap.verge.version.is_empty() { "—".into() } else { self.snap.verge.version.clone() };
-        section_card(
-            self.say("Verge 高级设置", "Advanced"),
-            v_flex()
-                .gap_1()
-                .pb(px(8.))
-                .child(setting_row(self.say("备份设置", "Backup"), self.open_panel("backup", cx), cx))
-                .child(setting_row(
-                    self.say("运行时配置", "Runtime"),
-                    Button::new("view-runtime-set").xsmall().ghost().label(self.say("查看", "View")).on_click(cx.listener(|this, _, _, cx| {
-                        this.send(Cmd::ViewRuntime);
-                        cx.notify();
-                    })), cx))
-                .child(setting_row(self.say("打开配置目录", "App folder"), dir_button("open-app", DirKind::App, cx), cx))
-                .child(setting_row(self.say("打开内核目录", "Core folder"), dir_button("open-core-dir", DirKind::Core, cx), cx))
-                .child(setting_row(self.say("打开日志目录", "Logs"), dir_button("open-logs-set", DirKind::Logs, cx), cx))
-                .child(setting_row(
-                    self.say("检查更新", "Updates"),
-                    h_flex().gap_1().child(Button::new("check-update").loading(self.busy("check-update")).xsmall().ghost().label(self.say("检查", "Check")).on_click(cx.listener(|this, _, _, cx| {
-                        this.request("check-update", Cmd::CheckUpdate);
-                        cx.notify();
-                    }))).when(!self.update_url.is_empty(), |row| {
-                        let url = self.update_url.clone();
-                        row.child(Button::new("open-release").xsmall().ghost().label(self.say("前往发布页", "Open release")).on_click(move |_, _, _| open_url(&url)))
-                    }).when(!self.update_asset.is_empty(), |row| {
-                        row.child(Button::new("download-update").xsmall().primary().loading(self.update_busy).label(self.say("下载并安装", "Download and install")).on_click(cx.listener(|this, _, _, cx| {
-                            this.send(Cmd::DownloadUpdate);
-                            cx.notify();
-                        })))
-                    }).when(self.update_busy, |row| {
-                        row.child(Button::new("cancel-update").xsmall().ghost().label(self.say("取消下载", "Cancel download")).on_click(cx.listener(|this, _, _, cx| {
-                            this.send(Cmd::CancelUpdate);
-                            cx.notify();
-                        })))
-                    }), cx))
-                .child(setting_row(
-                    self.say("开发者工具", "Developer tools"),
-                    Button::new("devtools").xsmall().ghost().label(self.say("打开", "Open")).on_click(cx.listener(|this, _, _, cx| {
-                        this.toast(true, this.say("日志目录已打开", "Opened the log folder"));
-                        this.send(Cmd::OpenDir(DirKind::Logs));
-                        cx.notify();
-                    })), cx))
-                .child(setting_row(
-                    self.say("自动进入轻量模式", "Auto lightweight mode"),
-                    h_flex().gap_1().child(Switch::new("lite-auto").checked(self.snap.verge.auto_lightweight).on_change(cx.listener(|this, on, _, cx| {
-                        this.send(Cmd::PatchVergeBool { key: "enable_auto_light_weight_mode".into(), on: *on });
-                        cx.notify();
-                    }))).child(Button::new("lite-mode").xsmall().ghost().label(self.say("立即进入", "Enter now")).on_click(|_, _, _| crate::tray::enter_lightweight())), cx))
-                .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("关闭窗口后进入", "Enter after the window closes")))
-                .child(self.number_choices(cx, "auto_light_weight_minutes", self.snap.verge.lightweight_minutes, &[("lite-5", "5 分钟", 5), ("lite-10", "10 分钟", 10), ("lite-30", "30 分钟", 30)]))
-                .child(setting_row(
-                    self.say("退出", "Quit"),
-                    Button::new("quit-app").xsmall().danger().label(self.say("退出", "Quit")).on_click(cx.listener(|this, _, _, cx| { this.send(Cmd::Quit); cx.notify(); })), cx))
-                .child(setting_row(
-                    self.say("导出诊断", "Diagnostics"),
-                    Button::new("diag").xsmall().ghost().label(self.say("导出", "Export")).on_click(cx.listener(|this, _, _, cx| {
-                        let text = crate::bridge::diagnostic_text(this.snap.service_running, this.snap.core_ok, &this.snap.core_message);
-                        this.copy_text(cx, &text);
-                    })), cx))
-                .child(setting_row(self.say("版本", "Version"), h_flex().gap_1().items_center().child(div().text_xs().child(format!("2.5.9 / {version}"))).child(Button::new("copy-version").xsmall().ghost().label(self.say("复制", "Copy")).on_click(cx.listener(|this, _, _, cx| this.copy_text(cx, "2.5.9")))), cx)), cx).into_any_element()
-    }
-
-    fn settings_panel(&mut self, window: &mut Window, id: &str, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let title = match id {
-            "ports" => self.say("端口设置", "Ports"),
-            "dns" => self.say("DNS 配置", "DNS"),
-            "controller" => self.say("外部控制器", "Controller"),
-            "web" => self.say("网页界面", "Web UI"),
-            "core" => self.say("Clash 内核", "Core"),
-            "iface" => self.say("网络接口", "Network interfaces"),
-            "geo" => self.say("地理数据", "Geo data"),
-            "tunnels" => self.say("流量隧道", "Tunnels"),
-            "theme" => self.say("主题设置", "Theme"),
-            "layout" => self.say("界面设置", "Layout"),
-            "misc" => self.say("杂项", "Misc"),
-            "hotkey" => self.say("热键设置", "Hotkeys"),
-            "backup" => self.say("备份设置", "Backup"),
-            "lite" => self.say("轻量模式设置", "Lite Mode Settings"),
-            _ => "",
-        };
-        let inner: gpui_kit::AnyElement = match id {
-            "ports" => self.ports_panel(cx).into_any_element(),
-            "controller" => self.controller_panel(cx).into_any_element(),
-            "iface" => self.iface_panel(cx).into_any_element(),
-            "web" => self.web_panel(cx).into_any_element(),
-            "dns" => self.dns_panel(window, cx).into_any_element(),
-            "core" => self.core_panel(cx).into_any_element(),
-            "geo" => v_flex().gap_2().child(div().text_sm().text_color(muted(cx)).child(self.say("向内核请求更新地理数据。", "Ask the core to update geo data."))).child(Button::new("reload-geo").loading(self.busy("geo")).small().primary().label(self.say("更新地理数据", "Update geo data")).on_click(cx.listener(|this, _, _, cx| {
-                this.request("geo", Cmd::UpdateGeo);
-                cx.notify();
-            }))).into_any_element(),
-            "tunnels" => self.tunnels_panel(cx).into_any_element(),
-            "theme" => self.theme_panel(window, cx).into_any_element(),
-            "layout" => self.layout_panel(cx).into_any_element(),
-            "misc" => self.misc_panel(cx).into_any_element(),
-            "hotkey" => self.hotkey_panel(cx).into_any_element(),
-            "backup" => self.backup_panel(cx).into_any_element(),
-            "lite" => self.lite_panel(cx).into_any_element(),
-            _ => div().into_any_element(),
-        };
-        v_flex()
-            .w_full()
-            .gap_2()
-            .p(px(14.))
-            .rounded(px(12.))
-            .bg(card_bg(cx))
-            .border_1()
-            .border_color(line(cx))
-            .child(h_flex().justify_between().items_center().child(div().font_semibold().child(title)).child(Button::new("close-panel").ghost().small().label(self.say("完成", "Done")).on_click(cx.listener(|this, _, _, cx| {
-                this.set_mark("settings-panel", "");
-                cx.notify();
-            }))))
-            .child(inner).into_any_element()
-    }
-
-    fn layout_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let verge = self.snap.verge.clone();
-        v_flex()
-            .gap_1()
-            .child(setting_row(self.say("收起侧边导航栏", "Collapse navigation bar"), Switch::new("collapse-nav").checked(verge.collapse_navbar).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::SetCollapse(*on));
-                cx.notify();
-            })), cx))
-            .child(setting_row(self.say("流量图", "Traffic graph"), Switch::new("traffic-graph").checked(verge.traffic_graph).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::SetTrafficGraph(*on));
-                cx.notify();
-            })), cx))
-            .child(setting_row(self.say("内存占用", "Memory"), Switch::new("mem-usage").checked(verge.enable_memory).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_memory_usage".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(setting_row(self.say("代理组图标", "Group icons"), Switch::new("group-icon").checked(verge.enable_group_icon).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_group_icon".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(setting_row(self.say("失焦暂停流量动画", "Pause graph when blurred"), Switch::new("pause-graph").checked(verge.pause_traffic_on_blur).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "pause_render_traffic_stats_on_blur".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(setting_row(self.say("悬停字母导航", "Letter navigator"), Switch::new("hover-nav").checked(verge.hover_navigator).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_hover_jump_navigator".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("菜单图标", "Menu icons")))
-            .child(self.text_choices(cx, "menu_icon", &verge.menu_icon, &[("icon-mono", "单色", "monochrome"), ("icon-color", "彩色", "colorful"), ("icon-off", "关闭", "disable")]))
-            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("通知位置", "Notice position")))
-            .child(self.text_choices(cx, "notice_position", &verge.notice_position, &[
-                ("notice-tr", "右上", "top-right"),
-                ("notice-br", "右下", "bottom-right"),
-                ("notice-tl", "左上", "top-left"),
-                ("notice-bl", "左下", "bottom-left"),
-            ]))
-            .child(setting_row(self.say("托盘网速", "Tray speed"), Switch::new("tray-speed").checked(verge.enable_tray_speed).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_tray_speed".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(setting_row(self.say("托盘图标", "Tray icon"), Switch::new("tray-icon").checked(verge.enable_tray_icon).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_tray_icon".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("悬浮跳转导航延迟", "Navigator delay")))
-            .child(self.number_choices(cx, "hover_jump_navigator_delay", verge.hover_navigator_delay, &[("delay-150", "150", 150), ("delay-280", "280", 280), ("delay-500", "500", 500)]))
-            .child(div().px(px(8.)).pt(px(8.)).text_xs().text_color(muted(cx)).child(self.say("托盘代理组显示", "Tray proxy groups")))
-            .child(self.text_choices(cx, "tray_proxy_groups_display_mode", &verge.tray_groups_mode, &[("tray-g-default", "子菜单", "default"), ("tray-g-inline", "一级菜单", "inline"), ("tray-g-off", "关闭", "disable")]))
-            .child(setting_row(self.say("出站模式显示在一级菜单", "Outbound modes on the top menu"), Switch::new("tray-inline-mode").checked(verge.tray_inline_outbound).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "tray_inline_outbound_modes".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(self.tray_icon_button(cx, "common", "常规托盘图标", "Normal tray icon", verge.common_tray_icon))
-            .child(self.tray_icon_button(cx, "sysproxy", "系统代理托盘图标", "System proxy tray icon", verge.sysproxy_tray_icon))
-            .child(self.tray_icon_button(cx, "tun", "TUN 模式托盘图标", "TUN tray icon", verge.tun_tray_icon))
-            .child(div().px(px(8.)).pt(px(8.)).text_xs().text_color(muted(cx)).child(self.say("代理组工具位置", "Proxy group tools")))
-            .child(self.text_choices(cx, "proxy_group_tools_position", if verge.proxy_tools_left { "left" } else { "right" }, &[("tools-right", "右侧", "right"), ("tools-left", "左侧", "left")]))
-            .into_any_element()
-    }
-
-    fn misc_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let verge = self.snap.verge.clone();
-        v_flex()
-            .gap_2()
-            .child(setting_row(self.say("自动检查更新", "Check for updates"), Switch::new("auto-update").checked(verge.auto_check_update).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::SetAutoCheckUpdate(*on));
-                cx.notify();
-            })), cx))
-            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("应用日志等级", "App log level")))
-            .child(self.text_choices(cx, "app_log_level", &verge.app_log_level, &[("log-silent", "silent", "silent"), ("log-error", "error", "error"), ("log-warn", "warn", "warn"), ("log-info", "info", "info"), ("log-debug", "debug", "debug"), ("log-trace", "trace", "trace")]))
-            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("日志大小上限", "Log size limit")))
-            .child(self.number_choices(cx, "app_log_max_size", verge.app_log_max_size, &[("log-64", "64 KiB", 64), ("log-128", "128 KiB", 128), ("log-256", "256 KiB", 256), ("log-512", "512 KiB", 512)]))
-            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("日志文件数量", "Log file count")))
-            .child(self.number_choices(cx, "app_log_max_count", verge.app_log_max_count, &[("logn-4", "4", 4), ("logn-8", "8", 8), ("logn-16", "16", 16)]))
-            .child(setting_row(self.say("切换节点时关闭连接", "Close connections on change"), Switch::new("auto-close").checked(verge.auto_close_connection).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "auto_close_connection".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(setting_row(self.say("内置扩展脚本", "Builtin enhancement"), Switch::new("builtin-enhanced").checked(verge.enable_builtin_enhanced).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_builtin_enhanced".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("代理列数", "Proxy columns")))
-            .child(self.number_choices(cx, "proxy_layout_column", if verge.proxy_layout_column == 0 { 6 } else { verge.proxy_layout_column as u64 }, &[("col-auto", "自动", 6), ("col-1", "1", 1), ("col-2", "2", 2), ("col-3", "3", 3), ("col-4", "4", 4), ("col-5", "5", 5)]))
-            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("自动清理日志", "Auto log cleanup")))
-            .child(self.number_choices(cx, "auto_log_clean", verge.auto_log_clean as u64, &[("clean-0", "不清理", 0), ("clean-1", "1 天", 1), ("clean-7", "7 天", 2), ("clean-30", "30 天", 3), ("clean-90", "90 天", 4)]))
-            .child(setting_row(self.say("自动检测当前节点延迟", "Auto delay check"), Switch::new("auto-delay").checked(verge.enable_auto_delay).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_auto_delay_detection".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(self.number_choices(cx, "auto_delay_detection_interval_minutes", verge.auto_delay_minutes, &[("delay-m-5", "5 分钟", 5), ("delay-m-10", "10 分钟", 10), ("delay-m-30", "30 分钟", 30)]))
-            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("延迟测试超时", "Latency timeout")))
-            .child(self.number_choices(cx, "default_latency_timeout", verge.latency_timeout, &[("lat-3", "3 秒", 3000), ("lat-5", "5 秒", 5000), ("lat-10", "10 秒", 10000)]))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("延迟测试链接", "Latency test URL")))
-            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.latency_input).small())).child(Button::new("save-latency").loading(self.busy("latency-url")).small().ghost().label(self.say("保存", "Save")).on_click(cx.listener(|this, _, _, cx| {
-                this.request("latency-url", Cmd::SetLatencyUrl(this.latency_input.read(cx).value().to_string()));
-                cx.notify();
-            }))))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("系统代理绕过", "Proxy bypass")))
-            .child(Input::new(&self.bypass_input).small())
-            .child(Button::new("save-bypass").loading(self.busy("bypass")).small().ghost().label(self.say("保存绕过规则", "Save bypass")).on_click(cx.listener(|this, _, _, cx| {
-                this.request("bypass", Cmd::SetBypass(this.bypass_input.read(cx).value().to_string()));
-                cx.notify();
-            })))
-            .child(setting_row(self.say("代理守卫", "Proxy guard"), Switch::new("proxy-guard").checked(verge.enable_proxy_guard).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_proxy_guard".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("守卫间隔", "Guard interval")))
-            .child(self.number_choices(cx, "proxy_guard_duration", verge.proxy_guard_duration, &[("guard-30", "30 秒", 30), ("guard-60", "60 秒", 60), ("guard-300", "5 分钟", 300)]))
-            .child(setting_row(self.say("始终使用默认绕过", "Default bypass"), Switch::new("default-bypass").checked(verge.use_default_bypass).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "use_default_bypass".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(setting_row(self.say("绕过检查", "Bypass check"), Switch::new("bypass-check").checked(verge.enable_bypass_check).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_bypass_check".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(setting_row(self.say("PAC 模式", "PAC"), Switch::new("pac-mode").checked(verge.proxy_auto_config).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "proxy_auto_config".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("代理主机", "Proxy host")))
-            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.host_input).small())).child(Button::new("save-host").small().ghost().label(self.say("保存", "Save")).on_click(cx.listener(|this, _, _, cx| {
-                this.send(Cmd::PatchVergeText { key: "proxy_host".into(), value: this.host_input.read(cx).value().to_string() });
-                cx.notify();
-            }))))
-            .into_any_element()
-    }
-
-    fn backup_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let verge = self.snap.verge.clone();
-        v_flex()
-            .gap_2()
-            .child(setting_row(self.say("定时备份", "Scheduled backup"), Switch::new("auto-backup").checked(verge.auto_backup).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_auto_backup_schedule".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(setting_row(self.say("变更时备份", "Backup on change"), Switch::new("backup-change").checked(verge.auto_backup_on_change).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "auto_backup_on_change".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("备份间隔", "Interval")))
-            .child(self.number_choices(cx, "auto_backup_interval_hours", verge.auto_backup_hours, &[("bak-12", "12 小时", 12), ("bak-24", "24 小时", 24), ("bak-72", "72 小时", 72)]))
-            .child(div().text_xs().text_color(muted(cx)).child("WebDAV"))
-            .child(Input::new(&self.webdav_url).small())
-            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.webdav_user).small())).child(div().flex_1().child(Input::new(&self.webdav_pass).small())))
-            .child(Button::new("save-webdav").loading(self.busy("webdav")).small().ghost().label(self.say("保存 WebDAV", "Save WebDAV")).on_click(cx.listener(|this, _, _, cx| {
-                this.request("webdav", Cmd::SaveWebdav {
-                    url: this.webdav_url.read(cx).value().to_string(),
-                    user: this.webdav_user.read(cx).value().to_string(),
-                    pass: this.webdav_pass.read(cx).value().to_string(),
-                });
-                cx.notify();
-            })))
-            .child(h_flex().gap_2().child(Button::new("create-backup").loading(self.busy("backup")).primary().small().label(self.say("创建本地备份", "Create local backup")).on_click(cx.listener(|this, _, _, cx| {
-                this.request("backup", Cmd::CreateBackup);
-                cx.notify();
-            }))).child(Button::new("import-backup").loading(self.busy("backup-import")).small().ghost().label(self.say("导入备份", "Import backup")).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(path) = crate::bridge::pick_file(this.say("导入备份", "Import backup")) {
-                    this.request("backup-import", Cmd::ImportBackup(path));
-                }
-                cx.notify();
-            }))).child(Button::new("webdav-upload").loading(self.busy("webdav-upload")).small().ghost().label(self.say("上传 WebDAV", "Upload WebDAV")).on_click(cx.listener(|this, _, _, cx| {
-                this.request("webdav-upload", Cmd::UploadWebdav);
-                cx.notify();
-            }))).child(Button::new("webdav-list").loading(self.busy("webdav-list")).small().ghost().label(self.say("刷新 WebDAV", "Refresh WebDAV")).on_click(cx.listener(|this, _, _, cx| {
-                this.request("webdav-list", Cmd::ListWebdav);
-                cx.notify();
-            }))))
-            .child(if self.webdav_files.is_empty() {
-                div().text_xs().text_color(muted(cx)).child(self.say("还没有 WebDAV 备份", "No WebDAV backups")).into_any_element()
-            } else {
-                v_flex().gap_1().children(self.webdav_files.clone().into_iter().map(|name| {
-                    let restore = name.clone();
-                    let delete = name.clone();
-                    h_flex().justify_between().items_center().child(div().text_xs().child(name)).child(h_flex().gap_1()
-                        .child(Button::new(SharedString::from(format!("webdav-restore-{restore}"))).loading(self.busy(&format!("webdav:{restore}"))).xsmall().ghost().label(self.say("恢复", "Restore")).on_click(cx.listener(move |this, _, _, cx| {
-                            this.request(format!("webdav:{restore}"), Cmd::RestoreWebdav(restore.clone()));
-                            cx.notify();
-                        })))
-                        .child(Button::new(SharedString::from(format!("webdav-del-{delete}"))).loading(self.busy(&format!("webdav-del:{delete}"))).xsmall().danger().label(self.say("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
-                            this.request(format!("webdav-del:{delete}"), Cmd::DeleteWebdav(delete.clone()));
-                            cx.notify();
-                        }))))
-                })).into_any_element()
-            })
-            .child(if self.snap.backups.is_empty() {
-                div().text_xs().text_color(muted(cx)).child(self.say("还没有本地备份", "No local backups")).into_any_element()
-            } else {
-                v_flex().gap_1().children(self.snap.backups.clone().into_iter().map(|name| {
-                    let restore = name.clone();
-                    let delete = name.clone();
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(div().text_xs().child(name))
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .when(restore.to_ascii_lowercase().ends_with(".zip"), |row| {
-                                    let export_name = restore.clone();
-                                    let job = format!("backup-export:{export_name}");
-                                    row.child(Button::new(SharedString::from(job.clone())).loading(self.busy(&job)).xsmall().ghost().label(self.say("导出", "Export")).on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(dest) = crate::bridge::pick_save(this.say("导出备份", "Export backup"), &export_name) {
-                                            this.request(format!("backup-export:{export_name}"), Cmd::ExportBackup { name: export_name.clone(), dest });
-                                        }
-                                        cx.notify();
-                                    })))
-                                })
-                                .child(Button::new(SharedString::from(format!("restore-{restore}"))).loading(self.busy(&format!("backup:{restore}"))).xsmall().ghost().label(self.say("恢复", "Restore")).on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request(format!("backup:{restore}"), Cmd::RestoreBackup(restore.clone()));
-                                    cx.notify();
-                                })))
-                                .child(Button::new(SharedString::from(format!("backup-del-{delete}"))).loading(self.busy(&format!("backup-del:{delete}"))).xsmall().danger().label(self.say("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request(format!("backup-del:{delete}"), Cmd::DeleteBackup(delete.clone()));
-                                    cx.notify();
-                                }))),
-                        )
-                })).into_any_element()
-            }).into_any_element()
-    }
-
-    fn lite_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let verge = self.snap.verge.clone();
-        v_flex()
-            .gap_2()
-            .child(setting_row(
-                self.say("立即进入轻量模式", "Enter lightweight mode now"),
-                Button::new("lite-enter-now").xsmall().primary().label(self.say("启用", "Enable")).on_click(|_, _, _| crate::tray::enter_lightweight()),
-                cx,
-            ))
-            .child(setting_row(
-                self.say("自动进入轻量模式", "Auto lightweight mode"),
-                Switch::new("lite-auto-switch").checked(verge.auto_lightweight).on_change(cx.listener(|this, on, _, cx| {
-                    this.send(Cmd::PatchVergeBool { key: "enable_auto_light_weight_mode".into(), on: *on });
-                    cx.notify();
-                })),
-                cx,
-            ))
-            .when(verge.auto_lightweight, |this| {
-                this.child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(self.say("自动进入轻量模式延迟", "Auto enter delay")))
-                    .child(self.number_choices(cx, "auto_light_weight_minutes", verge.lightweight_minutes, &[
-                        ("lite-5", "5 分钟", 5),
-                        ("lite-10", "10 分钟", 10),
-                        ("lite-30", "30 分钟", 30),
-                        ("lite-60", "60 分钟", 60),
-                    ]))
-                    .child(div().px(px(8.)).text_xs().text_color(muted(cx)).child(if self.en() {
-                        format!("Lite mode will activate {} minutes after the window closes.", verge.lightweight_minutes)
-                    } else {
-                        format!("关闭窗口后，轻量模式将在 {} 分钟后自动激活。", verge.lightweight_minutes)
-                    }))
-            })
-            .into_any_element()
-    }
-
-    fn number_choices(&mut self, cx: &mut Context<Self>, key: &str, current: u64, items: &[(&str, &str, i64)]) -> gpui_kit::AnyElement {
-        let key = key.to_string();
-        h_flex().px(px(8.)).gap_1().flex_wrap().children(items.iter().map(|(id, label, value)| {
-            let selected = current as i64 == *value;
-            let value = *value;
-            let key = key.clone();
-            let mut button = Button::new(SharedString::from((*id).to_string())).xsmall().label(*label);
-            button = if selected { button.primary() } else { button.ghost() };
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                this.send(Cmd::PatchVergeNumber { key: key.clone(), value });
-                cx.notify();
-            }))
-        })).into_any_element()
-    }
-
-    fn ports_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let verge = self.snap.verge.clone();
-        v_flex()
-            .gap_2()
-            .child(div().text_xs().text_color(muted(cx)).child(format!("{} {}", self.say("混合代理端口", "Mixed port"), verge.mixed_port)))
-            .child(self.port_row("mixed", &self.port_input.clone(), cx))
-            .child(setting_row(self.say("SOCKS 代理端口", "SOCKS"), self.hold("socks", Switch::new("socks-on").checked(verge.socks_enabled).disabled(self.busy("socks")).on_change(cx.listener(|this, on, _, cx| {
-                let port = read_port(&this.socks_input.read(cx).value().to_string()).unwrap_or(this.snap.verge.socks_port);
-                this.request("socks", Cmd::SetSocks { port, enabled: *on });
-                cx.notify();
-            }))), cx))
-            .child(self.port_row("socks", &self.socks_input.clone(), cx))
-            .child(setting_row(self.say("HTTP(S) 代理端口", "HTTP"), self.hold("http", Switch::new("http-on").checked(verge.http_enabled).disabled(self.busy("http")).on_change(cx.listener(|this, on, _, cx| {
-                let port = read_port(&this.http_input.read(cx).value().to_string()).unwrap_or(this.snap.verge.http_port);
-                this.request("http", Cmd::SetHttp { port, enabled: *on });
-                cx.notify();
-            }))), cx))
-            .child(self.port_row("http", &self.http_input.clone(), cx))
-            .when(cfg!(not(windows)), |this| {
-                this.child(setting_row(self.say("Redir 透明代理端口", "Redir"), self.hold("redir", Switch::new("redir-on").checked(verge.redir_enabled).disabled(self.busy("redir")).on_change(cx.listener(|this, on, _, cx| {
-                    let port = read_port(&this.redir_input.read(cx).value().to_string()).unwrap_or(this.snap.verge.redir_port);
-                    this.request("redir", Cmd::SetRedir { port, enabled: *on });
-                    cx.notify();
-                }))), cx)).child(self.port_row("redir", &self.redir_input.clone(), cx))
-            })
-            .when(cfg!(target_os = "linux"), |this| {
-                this.child(setting_row(self.say("Tproxy 透明代理端口", "Tproxy"), self.hold("tproxy", Switch::new("tproxy-on").checked(verge.tproxy_enabled).disabled(self.busy("tproxy")).on_change(cx.listener(|this, on, _, cx| {
-                    let port = read_port(&this.tproxy_input.read(cx).value().to_string()).unwrap_or(this.snap.verge.tproxy_port);
-                    this.request("tproxy", Cmd::SetTproxy { port, enabled: *on });
-                    cx.notify();
-                }))), cx)).child(self.port_row("tproxy", &self.tproxy_input.clone(), cx))
-            })
-            .into_any_element()
-    }
-
-    fn web_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let saved = self.snap.verge.web_ui_set;
-        let list = if saved { self.snap.verge.web_ui_list.clone() } else { default_web_uis() };
-        let editing = self.mark_text("web-edit");
-        let controller = self.snap.verge.controller.clone();
-        let secret = self.snap.verge.secret.clone();
-        v_flex()
-            .gap_2()
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("支持 %host、%port、%secret", "Supports %host, %port, %secret")))
-            .child(if list.is_empty() {
-                div().text_xs().text_color(muted(cx)).child(self.say("还没有网页界面", "No dashboards")).into_any_element()
-            } else {
-                v_flex().gap_1().children(list.iter().enumerate().map(|(index, item)| {
-                    let url = item.clone();
-                    let controller = controller.clone();
-                    let secret = secret.clone();
-                    let index_edit = index.to_string();
-                    h_flex().justify_between().items_center().gap_2()
-                        .child(div().flex_1().text_xs().text_ellipsis().child(item.clone()))
-                        .child(Button::new(SharedString::from(format!("web-open-{index}"))).xsmall().ghost().label(self.say("打开", "Open")).on_click(cx.listener(move |this, _, _, cx| {
-                            match expand_web_ui(&url, &controller, &secret) {
-                                Ok(opened) => open_url(&opened),
-                                Err(error) => this.toast(false, error),
-                            }
-                            cx.notify();
-                        })))
-                        .child(Button::new(SharedString::from(format!("web-edit-{index}"))).xsmall().ghost().label(self.say("编辑", "Edit")).on_click(cx.listener(move |this, _, window, cx| {
-                            let current = this.web_list(cx);
-                            if let Some(value) = current.get(index) {
-                                crate::app::set_input(&this.web_input, value, window, cx);
-                                this.set_mark("web-edit", index_edit.clone());
-                            }
-                            cx.notify();
-                        })))
-                        .child(Button::new(SharedString::from(format!("web-del-{index}"))).xsmall().danger().label(self.say("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
-                            let mut lines = this.web_list(cx);
-                            if index < lines.len() { lines.remove(index); }
-                            this.set_mark("web-edit", "");
-                            this.send(Cmd::PatchVergeLines { key: "web_ui_list".into(), lines });
-                            cx.notify();
-                        })))
-                })).into_any_element()
-            })
-            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.web_input).small())).child(Button::new("web-add").small().ghost().label(if editing.is_empty() { self.say("添加", "Add") } else { self.say("保存", "Save") }).on_click(cx.listener(|this, _, window, cx| {
-                let url = this.web_input.read(cx).value().trim().to_string();
-                if url.is_empty() {
-                    this.toast(false, this.say("请输入网页界面地址", "Enter a dashboard address"));
-                } else {
-                    let mut lines = this.web_list(cx);
-                    let edit = this.mark_text("web-edit");
-                    if let Ok(index) = edit.parse::<usize>() {
-                        if index < lines.len() { lines[index] = url; } else { lines.push(url); }
-                    } else if !lines.contains(&url) {
-                        lines.push(url);
-                    }
-                    this.set_mark("web-edit", "");
-                    crate::app::set_input(&this.web_input, "", window, cx);
-                    this.send(Cmd::PatchVergeLines { key: "web_ui_list".into(), lines });
-                }
-                cx.notify();
-            }))))
-            .into_any_element()
-    }
-
-    fn web_list(&self, _cx: &gpui_kit::App) -> Vec<String> {
-        if self.snap.verge.web_ui_set { self.snap.verge.web_ui_list.clone() } else { default_web_uis() }
-    }
-
-    fn hotkey_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn hotkey_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let verge = self.snap.verge.clone();
         let funcs = [
-            ("clash_mode_rule", "规则模式", "Rule"),
-            ("clash_mode_global", "全局模式", "Global"),
-            ("clash_mode_direct", "直连模式", "Direct"),
-            ("open_or_close_dashboard", "打开/关闭面板", "Dashboard"),
-            ("toggle_system_proxy", "系统代理", "System proxy"),
-            ("toggle_tun_mode", "TUN 模式", "TUN"),
-            ("entry_lightweight_mode", "轻量模式", "Lite mode"),
-            ("reactivate_profiles", "重新激活订阅", "Reactivate"),
+            ("clash_mode_rule", "规则模式", "Rule Mode"),
+            ("clash_mode_global", "全局模式", "Global Mode"),
+            ("clash_mode_direct", "直连模式", "Direct Mode"),
+            ("open_or_close_dashboard", "打开/关闭面板", "Toggle Dashboard"),
+            ("toggle_system_proxy", "系统代理", "System Proxy"),
+            ("toggle_tun_mode", "TUN 模式", "TUN Mode"),
+            ("entry_lightweight_mode", "轻量模式", "Lite Mode"),
+            ("reactivate_profiles", "重新激活订阅", "Reactivate Profiles"),
         ];
-        let current = if self.mark_text("hotkey-func").is_empty() { "toggle_system_proxy".to_string() } else { self.mark_text("hotkey-func") };
+        let current = if self.mark_text("hotkey-func").is_empty() {
+            "toggle_system_proxy".to_string()
+        } else {
+            self.mark_text("hotkey-func")
+        };
+
         v_flex()
-            .gap_2()
-            .child(setting_row(self.say("启用全局热键", "Global hotkeys"), Switch::new("global-hotkey").checked(verge.enable_global_hotkey).on_change(cx.listener(|this, on, _, cx| {
-                this.send(Cmd::PatchVergeBool { key: "enable_global_hotkey".into(), on: *on });
-                cx.notify();
-            })), cx))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("功能", "Action")))
-            .child(h_flex().gap_1().flex_wrap().children(funcs.into_iter().map(|(id, zh, en)| {
-                let selected = crate::hotkey::canonical_hotkey(&current) == crate::hotkey::canonical_hotkey(id);
-                let id = id.to_string();
-                let mut button = Button::new(SharedString::from(format!("hk-fn-{id}"))).xsmall().label(self.say(zh, en));
-                button = if selected { button.primary() } else { button.ghost() };
-                button.on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_mark("hotkey-func", id.clone());
-                    cx.notify();
-                }))
-            })))
-            .child(h_flex().gap_2().child(div().flex_1().child(self.hotkey_capture(cx))).child(Button::new("hk-add").small().primary().label(self.say("添加", "Add")).on_click(cx.listener(|this, _, _, cx| {
-                let marked = this.mark_text("hotkey-func");
-                let func = crate::hotkey::canonical_hotkey(if marked.is_empty() { "toggle_system_proxy" } else { &marked }).unwrap_or("toggle_system_proxy").to_string();
-                let key = if this.hotkey_keys.is_empty() { String::new() } else { this.hotkey_keys.join("+") };
-                if key.is_empty() {
-                    this.toast(false, this.say("请按下快捷键", "Press a shortcut"));
+            .w_full()
+            .gap_3()
+            .child(panel_group(
+                cx,
+                self.say("快捷键录制", "Shortcut Recorder"),
+                v_flex()
+                    .gap_2()
+                    .child(setting_row(
+                        self.say("启用全局热键", "Enable Global Hotkeys"),
+                        Switch::new("global-hotkey")
+                            .checked(verge.enable_global_hotkey)
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.send(Cmd::PatchVergeBool {
+                                    key: "enable_global_hotkey".into(),
+                                    on: *on,
+                                });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(field_label(cx, self.say("绑定功能", "Action")))
+                    .child(h_flex().px(px(10.)).gap_1().flex_wrap().children(
+                        funcs.into_iter().map(|(id, zh, en)| {
+                            let selected = crate::hotkey::canonical_hotkey(&current)
+                                == crate::hotkey::canonical_hotkey(id);
+                            let id = id.to_string();
+                            let mut button = Button::new(SharedString::from(format!("hk-fn-{id}")))
+                                .xsmall()
+                                .label(self.say(zh, en));
+                            button = if selected { button.primary() } else { button.ghost() };
+                            button.on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_mark("hotkey-func", id.clone());
+                                cx.notify();
+                            }))
+                        }),
+                    ))
+                    .child(
+                        h_flex()
+                            .px(px(10.))
+                            .pt(px(4.))
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().child(self.hotkey_capture(cx)))
+                            .child(
+                                Button::new("hk-add")
+                                    .small()
+                                    .primary()
+                                    .icon(IconName::Plus)
+                                    .label(self.say("绑定", "Bind"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let marked = this.mark_text("hotkey-func");
+                                        let func = crate::hotkey::canonical_hotkey(
+                                            if marked.is_empty() {
+                                                "toggle_system_proxy"
+                                            } else {
+                                                &marked
+                                            },
+                                        )
+                                        .unwrap_or("toggle_system_proxy")
+                                        .to_string();
+                                        let key = if this.hotkey_keys.is_empty() {
+                                            String::new()
+                                        } else {
+                                            this.hotkey_keys.join("+")
+                                        };
+                                        if key.is_empty() {
+                                            this.toast(
+                                                false,
+                                                this.say("请按下快捷键", "Press a shortcut first"),
+                                            );
+                                        } else {
+                                            let mut lines: Vec<String> = this
+                                                .snap
+                                                .verge
+                                                .hotkeys
+                                                .iter()
+                                                .filter(|item| {
+                                                    crate::hotkey::canonical_hotkey(
+                                                        item.split(',').next().unwrap_or(""),
+                                                    )
+                                                    .unwrap_or("")
+                                                        != func
+                                                })
+                                                .cloned()
+                                                .collect();
+                                            lines.push(format!("{func},{key}"));
+                                            this.hotkey_keys.clear();
+                                            this.set_mark("hotkey-rec", "0");
+                                            this.send(Cmd::PatchVergeLines {
+                                                key: "hotkeys".into(),
+                                                lines,
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            ))
+            .child(panel_group(
+                cx,
+                self.say("已绑定热键", "Active Shortcuts"),
+                if verge.hotkeys.is_empty() {
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .text_xs()
+                        .text_color(muted(cx))
+                        .child(self.say("还没有配置热键", "No hotkeys configured"))
+                        .into_any_element()
                 } else {
-                    let mut lines: Vec<String> = this.snap.verge.hotkeys.iter().filter(|item| crate::hotkey::canonical_hotkey(item.split(',').next().unwrap_or("")).unwrap_or("") != func).cloned().collect();
-                    lines.push(format!("{func},{key}"));
-                    this.hotkey_keys.clear();
-                    this.set_mark("hotkey-rec", "0");
-                    this.send(Cmd::PatchVergeLines { key: "hotkeys".into(), lines });
-                }
-                cx.notify();
-            }))))
-            .child(if verge.hotkeys.is_empty() {
-                div().text_xs().text_color(muted(cx)).child(self.say("还没有热键", "No hotkeys")).into_any_element()
-            } else {
-                v_flex().gap_1().children(verge.hotkeys.iter().enumerate().map(|(index, item)| {
-                    let raw = item.clone();
-                    let (func, key) = raw.split_once(',').map(|(func, key)| (func.to_string(), key.to_string())).unwrap_or((raw.clone(), String::new()));
-                    let label = hotkey_label(&func);
-                    h_flex().justify_between().items_center().gap_2()
-                        .child(div().flex_1().text_xs().child(format!("{label}  {key}")))
-                        .child(Button::new(SharedString::from(format!("hk-del-{index}"))).xsmall().danger().label(self.say("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
-                            let lines: Vec<String> = this.snap.verge.hotkeys.iter().filter(|item| *item != &raw).cloned().collect();
-                            this.send(Cmd::PatchVergeLines { key: "hotkeys".into(), lines });
-                            cx.notify();
-                        })))
-                })).into_any_element()
-            })
+                    v_flex()
+                        .gap_1()
+                        .children(verge.hotkeys.iter().enumerate().map(|(index, item)| {
+                            let raw = item.clone();
+                            let (func, key) = raw
+                                .split_once(',')
+                                .map(|(func, key)| (func.to_string(), key.to_string()))
+                                .unwrap_or((raw.clone(), String::new()));
+                            let label = self.hotkey_label(&func).to_string();
+                            let parts: Vec<String> = key
+                                .split('+')
+                                .map(str::trim)
+                                .filter(|part| !part.is_empty())
+                                .map(str::to_string)
+                                .collect();
+                            h_flex()
+                                .px(px(10.))
+                                .py(px(7.))
+                                .rounded(px(8.))
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .hover(|s| s.bg(hover_bg(cx)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(ink(cx))
+                                        .text_ellipsis()
+                                        .child(label),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(4.))
+                                        .items_center()
+                                        .children(parts.into_iter().map(|part| kbd_pill(part, cx))),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("hk-del-{index}")))
+                                        .xsmall()
+                                        .danger()
+                                        .icon(IconName::Trash)
+                                        .tooltip(self.say("删除", "Delete"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let lines: Vec<String> = this
+                                                .snap
+                                                .verge
+                                                .hotkeys
+                                                .iter()
+                                                .filter(|item| *item != &raw)
+                                                .cloned()
+                                                .collect();
+                                            this.send(Cmd::PatchVergeLines {
+                                                key: "hotkeys".into(),
+                                                lines,
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                        }))
+                        .into_any_element()
+                },
+            ))
             .into_any_element()
     }
 
-    fn tunnels_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn tunnels_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.snap.verge.tunnels.clone();
-        let current = { let net = self.mark_text("tunnel-net"); if net.is_empty() { "tcp".to_string() } else { net } };
+        let current = {
+            let net = self.mark_text("tunnel-net");
+            if net.is_empty() { "tcp".to_string() } else { net }
+        };
+        let net_idx = match current.as_str() {
+            "udp" => 1,
+            "tcp+udp" => 2,
+            _ => 0,
+        };
+
         v_flex()
-            .gap_2()
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("协议", "Network")))
-            .child(h_flex().gap_1().children(["tcp", "udp", "tcp+udp"].into_iter().map(|net| {
-                let selected = current == net;
-                let net = net.to_string();
-                let mut button = Button::new(SharedString::from(format!("tn-{net}"))).xsmall().label(net.clone());
-                button = if selected { button.primary() } else { button.ghost() };
-                button.on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_mark("tunnel-net", net.clone());
-                    cx.notify();
-                }))
-            })))
-            .child(Input::new(&self.tunnel_addr).small())
-            .child(Input::new(&self.tunnel_target).small())
-            .child(Input::new(&self.tunnel_proxy).small())
-            .child(Button::new("tunnel-add").loading(self.busy("tunnels")).small().primary().label(self.say("添加", "Add")).on_click(cx.listener(|this, _, _, cx| {
-                let address = this.tunnel_addr.read(cx).value().trim().to_string();
-                let target = this.tunnel_target.read(cx).value().trim().to_string();
-                if address.is_empty() || target.is_empty() {
-                    this.toast(false, this.say("请填写本地地址和目标地址", "Enter the local and target addresses"));
+            .w_full()
+            .gap_3()
+            .child(panel_group(
+                cx,
+                self.say("新增流量隧道", "Add Tunnel"),
+                v_flex()
+                    .px(px(10.))
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(muted(cx))
+                                    .child(self.say("协议", "Protocol")),
+                            )
+                            .child(segmented_tabs(
+                                "tunnel-net-tabs",
+                                vec!["TCP".into(), "UDP".into(), "TCP+UDP".into()],
+                                net_idx,
+                                cx.listener(|this, idx: &usize, _, cx| {
+                                    let net = match *idx {
+                                        1 => "udp",
+                                        2 => "tcp+udp",
+                                        _ => "tcp",
+                                    };
+                                    this.set_mark("tunnel-net", net);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(Input::new(&self.tunnel_addr).small())
+                    .child(Input::new(&self.tunnel_target).small())
+                    .child(Input::new(&self.tunnel_proxy).small())
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("tunnel-add")
+                                .loading(self.busy("tunnels"))
+                                .small()
+                                .primary()
+                                .icon(IconName::Plus)
+                                .label(self.say("添加隧道", "Add Tunnel"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let address = this.tunnel_addr.read(cx).value().trim().to_string();
+                                    let target =
+                                        this.tunnel_target.read(cx).value().trim().to_string();
+                                    if address.is_empty() || target.is_empty() {
+                                        this.toast(
+                                            false,
+                                            this.say(
+                                                "请填写本地地址和目标地址",
+                                                "Enter both local and target addresses",
+                                            ),
+                                        );
+                                    } else {
+                                        let mut rows = this.snap.verge.tunnels.clone();
+                                        let network = {
+                                            let net = this.mark_text("tunnel-net");
+                                            if net.is_empty() { "tcp".to_string() } else { net }
+                                        };
+                                        rows.push(TunnelRow {
+                                            network,
+                                            address,
+                                            target,
+                                            proxy: this
+                                                .tunnel_proxy
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string(),
+                                        });
+                                        this.request("tunnels", Cmd::SaveTunnels(rows));
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            ))
+            .child(panel_group(
+                cx,
+                self.say("已有隧道", "Configured Tunnels"),
+                if rows.is_empty() {
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .text_xs()
+                        .text_color(muted(cx))
+                        .child(self.say("还没有流量隧道", "No tunnels configured"))
+                        .into_any_element()
                 } else {
-                    let mut rows = this.snap.verge.tunnels.clone();
-                    let network = { let net = this.mark_text("tunnel-net"); if net.is_empty() { "tcp".to_string() } else { net } };
-                    rows.push(TunnelRow { network, address, target, proxy: this.tunnel_proxy.read(cx).value().trim().to_string() });
-                    this.request("tunnels", Cmd::SaveTunnels(rows));
-                }
-                cx.notify();
-            })))
-            .child(if rows.is_empty() {
-                div().text_xs().text_color(muted(cx)).child(self.say("还没有流量隧道", "No tunnels")).into_any_element()
-            } else {
-                v_flex().gap_1().children(rows.iter().enumerate().map(|(index, row)| {
-                    let summary = format!("{}  {} → {}  {}", row.network, row.address, row.target, row.proxy);
-                    h_flex().justify_between().items_center().gap_2()
-                        .child(div().flex_1().text_xs().text_ellipsis().child(summary))
-                        .child(Button::new(SharedString::from(format!("tunnel-del-{index}"))).loading(self.busy("tunnels")).xsmall().danger().label(self.say("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
-                            let mut rows = this.snap.verge.tunnels.clone();
-                            if index < rows.len() { rows.remove(index); }
-                            this.request("tunnels", Cmd::SaveTunnels(rows));
-                            cx.notify();
-                        })))
-                })).into_any_element()
-            })
+                    v_flex()
+                        .gap_1()
+                        .children(rows.iter().enumerate().map(|(index, row)| {
+                            h_flex()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .hover(|s| s.bg(hover_bg(cx)))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .items_center()
+                                        .gap_2()
+                                        .child(proto_badge(row.network.to_uppercase(), cx))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .text_xs()
+                                                .text_color(ink(cx))
+                                                .text_ellipsis()
+                                                .child(format!("{} → {}", row.address, row.target)),
+                                        )
+                                        .when(!row.proxy.is_empty(), |r| {
+                                            r.child(proto_badge(row.proxy.clone(), cx))
+                                        }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("tunnel-del-{index}")))
+                                        .loading(self.busy("tunnels"))
+                                        .xsmall()
+                                        .danger()
+                                        .icon(IconName::Trash)
+                                        .tooltip(self.say("删除", "Delete"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut rows = this.snap.verge.tunnels.clone();
+                                            if index < rows.len() {
+                                                rows.remove(index);
+                                            }
+                                            this.request("tunnels", Cmd::SaveTunnels(rows));
+                                            cx.notify();
+                                        })),
+                                )
+                        }))
+                        .into_any_element()
+                },
+            ))
             .into_any_element()
     }
 
-    fn dns_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn dns_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_dns_form(window, cx);
         let flags = [
             ("enable", "启用 DNS", "Enable DNS"),
             ("ipv6", "IPv6", "IPv6"),
             ("prefer-h3", "优先使用 HTTP/3", "Prefer HTTP/3"),
-            ("respect-rules", "遵循路由规则", "Respect rules"),
-            ("use-hosts", "使用 Hosts", "Use hosts"),
-            ("use-system-hosts", "使用系统 Hosts", "Use system hosts"),
-            ("direct-nameserver-follow-policy", "直连域名服务器遵循策略", "Direct nameserver follows policy"),
-            ("geoip", "GeoIP 过滤", "GeoIP filter"),
+            ("respect-rules", "遵循路由规则", "Respect Rules"),
+            ("use-hosts", "使用 Hosts", "Use Hosts"),
+            ("use-system-hosts", "使用系统 Hosts", "Use System Hosts"),
+            (
+                "direct-nameserver-follow-policy",
+                "直连域名服务器遵循策略",
+                "Direct Nameserver Follows Policy",
+            ),
+            ("geoip", "GeoIP 过滤", "GeoIP Filter"),
         ];
         let texts = [
             ("listen", "DNS 监听地址", "Listen"),
-            ("fake-ip-range", "Fake IP 范围", "Fake IP range"),
-            ("fake-ip-range6", "Fake IP 范围 (IPv6)", "Fake IP range v6"),
-            ("default-nameserver", "默认域名服务器", "Default nameserver"),
+            ("fake-ip-range", "Fake IP 范围", "Fake IP Range"),
+            ("fake-ip-range6", "Fake IP 范围 (IPv6)", "Fake IP Range (IPv6)"),
+            ("default-nameserver", "默认域名服务器", "Default Nameserver"),
             ("nameserver", "域名服务器", "Nameserver"),
             ("fallback", "回退服务器", "Fallback"),
-            ("proxy-server-nameserver", "代理节点 DNS", "Proxy nameserver"),
-            ("direct-nameserver", "直连域名服务器", "Direct nameserver"),
-            ("fake-ip-filter", "Fake IP 过滤", "Fake IP filter"),
-            ("nameserver-policy", "域名服务器策略", "Nameserver policy"),
-            ("geoip-code", "GeoIP 国家代码", "GeoIP code"),
+            ("proxy-server-nameserver", "代理节点 DNS", "Proxy Server Nameserver"),
+            ("direct-nameserver", "直连域名服务器", "Direct Nameserver"),
+            ("fake-ip-filter", "Fake IP 过滤", "Fake IP Filter"),
+            ("nameserver-policy", "域名服务器策略", "Nameserver Policy"),
+            ("geoip-code", "GeoIP 国家代码", "GeoIP Code"),
             ("ipcidr", "回退 IP CIDR", "Fallback IP CIDR"),
-            ("domain", "回退域名", "Fallback domains"),
+            ("domain", "回退域名", "Fallback Domains"),
             ("hosts", "Hosts", "Hosts"),
         ];
+        let enhanced_idx = if self.dns_enhanced == "redir-host" { 1 } else { 0 };
+        let filter_idx = if self.dns_filter_mode == "whitelist" { 1 } else { 0 };
+
         v_flex()
-            .gap_2()
-            .children(flags.into_iter().map(|(key, zh, en)| self.dns_switch(cx, key, zh, en)))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("增强模式", "Enhanced mode")))
-            .child(self.dns_choice(cx, "enhanced", &self.dns_enhanced.clone(), &[("fake-ip", "Fake IP"), ("redir-host", "Redir Host")]))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("Fake IP 过滤模式", "Fake IP filter mode")))
-            .child(self.dns_choice(cx, "filter", &self.dns_filter_mode.clone(), &[("blacklist", "黑名单"), ("whitelist", "白名单")]))
-            .children(texts.into_iter().map(|(key, zh, en)| self.dns_text_row(cx, key, zh, en)))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("如果你不清楚这里的设置请不要修改，并保持 DNS 覆写关闭", "Leave DNS override off unless you know these settings.")))
-            .child(h_flex().gap_2().child(Button::new("reset-dns").small().ghost().label(self.say("重置为默认值", "Reset to default")).on_click(cx.listener(|this, _, window, cx| {
-                this.marks.remove("dns-ready");
-                this.dns_inputs.clear();
-                this.dns_flags.clear();
-                this.snap.verge.dns_text = crate::store::default_dns_document();
-                this.ensure_dns_form(window, cx);
-                this.toast(true, this.say("已填入默认 DNS，请保存后生效", "Default DNS filled in. Save to apply it."));
-                cx.notify();
-            }))).child(Button::new("save-dns").loading(self.busy("dns")).small().primary().label(self.say("保存", "Save")).on_click(cx.listener(|this, _, _, cx| {
-                match this.dns_document(cx) {
-                    Ok(body) => {
-                        this.request("dns", Cmd::SaveDns(body));
-                        this.marks.remove("dns-ready");
-                        this.dns_inputs.clear();
-                    }
-                    Err(text) => this.toast(false, text),
-                }
-                cx.notify();
-            }))))
+            .w_full()
+            .gap_3()
+            .child(panel_group(
+                cx,
+                self.say("基础开关与模式", "Core Options"),
+                v_flex()
+                    .gap_1()
+                    .children(flags.into_iter().map(|(key, zh, en)| self.dns_switch(cx, key, zh, en)))
+                    .child(setting_row(
+                        self.say("增强模式", "Enhanced Mode"),
+                        segmented_tabs(
+                            "dns-enhanced-tabs",
+                            vec!["Fake IP".into(), "Redir Host".into()],
+                            enhanced_idx,
+                            cx.listener(|this, idx: &usize, _, cx| {
+                                this.dns_enhanced = if *idx == 1 {
+                                    "redir-host".into()
+                                } else {
+                                    "fake-ip".into()
+                                };
+                                cx.notify();
+                            }),
+                        ),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        self.say("Fake IP 过滤模式", "Fake IP Filter Mode"),
+                        segmented_tabs(
+                            "dns-filter-tabs",
+                            vec![
+                                SharedString::from(self.say("黑名单", "Blacklist").to_string()),
+                                SharedString::from(self.say("白名单", "Whitelist").to_string()),
+                            ],
+                            filter_idx,
+                            cx.listener(|this, idx: &usize, _, cx| {
+                                this.dns_filter_mode = if *idx == 1 {
+                                    "whitelist".into()
+                                } else {
+                                    "blacklist".into()
+                                };
+                                cx.notify();
+                            }),
+                        ),
+                        cx,
+                    )),
+            ))
+            .child(panel_group(
+                cx,
+                self.say("服务器与策略", "Servers & Policies"),
+                v_flex()
+                    .px(px(10.))
+                    .gap_2()
+                    .children(texts.into_iter().map(|(key, zh, en)| self.dns_text_row(cx, key, zh, en))),
+            ))
+            .child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(warning_color().opacity(0.08))
+                    .border_1()
+                    .border_color(warning_color().opacity(0.24))
+                    .text_xs()
+                    .text_color(muted(cx))
+                    .whitespace_normal()
+                    .child(self.say(
+                        "如果你不清楚这里的设置请不要修改，并保持 DNS 覆写关闭。",
+                        "Leave DNS override off unless you are familiar with these settings.",
+                    )),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("reset-dns")
+                            .small()
+                            .ghost()
+                            .icon(IconName::RotateCcw)
+                            .label(self.say("重置为默认值", "Reset to Default"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.marks.remove("dns-ready");
+                                this.dns_inputs.clear();
+                                this.dns_flags.clear();
+                                this.snap.verge.dns_text = crate::store::default_dns_document();
+                                this.ensure_dns_form(window, cx);
+                                this.toast(
+                                    true,
+                                    this.say(
+                                        "已填入默认 DNS，请保存后生效",
+                                        "Default DNS filled in. Save to apply it.",
+                                    ),
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("save-dns")
+                            .loading(self.busy("dns"))
+                            .small()
+                            .primary()
+                            .label(self.say("保存 DNS", "Save DNS"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                match this.dns_document(cx) {
+                                    Ok(body) => {
+                                        this.request("dns", Cmd::SaveDns(body));
+                                        this.marks.remove("dns-ready");
+                                        this.dns_inputs.clear();
+                                    }
+                                    Err(text) => this.toast(false, text),
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -993,25 +3787,48 @@ impl VergeApp {
         if self.marked("dns-ready") {
             return;
         }
-        let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&self.snap.verge.dns_text).unwrap_or(serde_yaml_ng::Value::Null);
-        let hosts_doc = parsed.get("hosts").cloned().unwrap_or(serde_yaml_ng::Value::Null);
+        let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&self.snap.verge.dns_text)
+            .unwrap_or(serde_yaml_ng::Value::Null);
+        let hosts_doc = parsed
+            .get("hosts")
+            .cloned()
+            .unwrap_or(serde_yaml_ng::Value::Null);
         let dns = parsed.get("dns").cloned().unwrap_or(parsed);
         self.dns_enhanced = dns_text(&dns, "enhanced-mode", "fake-ip");
         self.dns_filter_mode = dns_text(&dns, "fake-ip-filter-mode", "blacklist");
-        for key in ["enable", "ipv6", "prefer-h3", "respect-rules", "use-hosts", "use-system-hosts", "direct-nameserver-follow-policy"] {
-            self.dns_flags.insert(key.to_string(), dns_bool(&dns, key, key == "enable"));
+        for key in [
+            "enable",
+            "ipv6",
+            "prefer-h3",
+            "respect-rules",
+            "use-hosts",
+            "use-system-hosts",
+            "direct-nameserver-follow-policy",
+        ] {
+            self.dns_flags
+                .insert(key.to_string(), dns_bool(&dns, key, key == "enable"));
         }
-        let filter = dns.get("fallback-filter").cloned().unwrap_or(serde_yaml_ng::Value::Null);
-        self.dns_flags.insert("geoip".into(), dns_bool(&filter, "geoip", true));
+        let filter = dns
+            .get("fallback-filter")
+            .cloned()
+            .unwrap_or(serde_yaml_ng::Value::Null);
+        self.dns_flags
+            .insert("geoip".into(), dns_bool(&filter, "geoip", true));
         let hosts = hosts_doc;
         let values = [
             ("listen", dns_text(&dns, "listen", ":53")),
             ("fake-ip-range", dns_text(&dns, "fake-ip-range", "198.18.0.1/16")),
-            ("fake-ip-range6", dns_text(&dns, "fake-ip-range6", "fdfe:dcba:9876::1/64")),
+            (
+                "fake-ip-range6",
+                dns_text(&dns, "fake-ip-range6", "fdfe:dcba:9876::1/64"),
+            ),
             ("default-nameserver", dns_list(&dns, "default-nameserver")),
             ("nameserver", dns_list(&dns, "nameserver")),
             ("fallback", dns_list(&dns, "fallback")),
-            ("proxy-server-nameserver", dns_list(&dns, "proxy-server-nameserver")),
+            (
+                "proxy-server-nameserver",
+                dns_list(&dns, "proxy-server-nameserver"),
+            ),
             ("direct-nameserver", dns_list(&dns, "direct-nameserver")),
             ("fake-ip-filter", dns_list(&dns, "fake-ip-filter")),
             ("nameserver-policy", dns_policy(&dns)),
@@ -1022,7 +3839,7 @@ impl VergeApp {
         ];
         for (key, value) in values {
             let input = cx.new(|cx| {
-                let mut state = gpui_kit::component::input::InputState::new(window, cx);
+                let mut state = InputState::new(window, cx);
                 state.set_value(value, window, cx);
                 state
             });
@@ -1031,116 +3848,207 @@ impl VergeApp {
         self.set_mark("dns-ready", "1");
     }
 
-    fn dns_switch(&mut self, cx: &mut Context<Self>, key: &str, zh: &str, en: &str) -> gpui_kit::AnyElement {
+    fn dns_switch(&self, cx: &Context<Self>, key: &str, zh: &str, en: &str) -> AnyElement {
         let on = self.dns_flags.get(key).copied().unwrap_or(false);
         let key_owned = key.to_string();
-        setting_row(self.say(zh, en), Switch::new(SharedString::from(format!("dns-{key}"))).checked(on).on_change(cx.listener(move |this, checked, _, cx| {
-            this.dns_flags.insert(key_owned.clone(), *checked);
-            cx.notify();
-        })), cx)
+        setting_row(
+            self.say(zh, en),
+            Switch::new(SharedString::from(format!("dns-{key}")))
+                .checked(on)
+                .on_change(cx.listener(move |this, checked, _, cx| {
+                    this.dns_flags.insert(key_owned.clone(), *checked);
+                    cx.notify();
+                })),
+            cx,
+        )
     }
 
-    fn dns_choice(&mut self, cx: &mut Context<Self>, which: &str, current: &str, items: &[(&str, &str)]) -> gpui_kit::AnyElement {
-        let which = which.to_string();
-        h_flex().gap_1().flex_wrap().children(items.iter().map(|(value, label)| {
-            let selected = current == *value;
-            let value = (*value).to_string();
-            let which = which.clone();
-            let mut button = Button::new(SharedString::from(format!("dns-{which}-{value}"))).xsmall().label(*label);
-            button = if selected { button.primary() } else { button.ghost() };
-            button.on_click(cx.listener(move |this, _, _, cx| {
-                if which == "enhanced" { this.dns_enhanced = value.clone(); } else { this.dns_filter_mode = value.clone(); }
-                cx.notify();
-            }))
-        })).into_any_element()
-    }
-
-    fn dns_text_row(&mut self, cx: &mut Context<Self>, key: &str, zh: &str, en: &str) -> gpui_kit::AnyElement {
+    fn dns_text_row(&self, cx: &Context<Self>, key: &str, zh: &str, en: &str) -> AnyElement {
         let label = self.say(zh, en).to_string();
         match self.dns_inputs.get(key).cloned() {
-            Some(input) => v_flex().gap(px(2.)).child(div().text_xs().text_color(muted(cx)).child(label)).child(Input::new(&input).small()).into_any_element(),
+            Some(input) => v_flex()
+                .gap(px(3.))
+                .child(div().text_xs().text_color(muted(cx)).child(label))
+                .child(Input::new(&input).small())
+                .into_any_element(),
             None => div().into_any_element(),
         }
     }
 
-    fn dns_document(&self, cx: &gpui_kit::App) -> Result<String, String> {
+    fn dns_document(&self, cx: &App) -> Result<String, String> {
         let mut dns = serde_yaml_ng::Mapping::new();
         let flag = |key: &str| self.dns_flags.get(key).copied().unwrap_or(false);
-        dns.insert(serde_yaml_ng::Value::String("enable".into()), serde_yaml_ng::Value::Bool(flag("enable")));
-        dns.insert(serde_yaml_ng::Value::String("enhanced-mode".into()), serde_yaml_ng::Value::String(self.dns_enhanced.clone()));
-        dns.insert(serde_yaml_ng::Value::String("fake-ip-filter-mode".into()), serde_yaml_ng::Value::String(self.dns_filter_mode.clone()));
-        for key in ["ipv6", "prefer-h3", "respect-rules", "use-hosts", "use-system-hosts", "direct-nameserver-follow-policy"] {
-            dns.insert(serde_yaml_ng::Value::String(key.into()), serde_yaml_ng::Value::Bool(flag(key)));
+        dns.insert(
+            serde_yaml_ng::Value::String("enable".into()),
+            serde_yaml_ng::Value::Bool(flag("enable")),
+        );
+        dns.insert(
+            serde_yaml_ng::Value::String("enhanced-mode".into()),
+            serde_yaml_ng::Value::String(self.dns_enhanced.clone()),
+        );
+        dns.insert(
+            serde_yaml_ng::Value::String("fake-ip-filter-mode".into()),
+            serde_yaml_ng::Value::String(self.dns_filter_mode.clone()),
+        );
+        for key in [
+            "ipv6",
+            "prefer-h3",
+            "respect-rules",
+            "use-hosts",
+            "use-system-hosts",
+            "direct-nameserver-follow-policy",
+        ] {
+            dns.insert(
+                serde_yaml_ng::Value::String(key.into()),
+                serde_yaml_ng::Value::Bool(flag(key)),
+            );
         }
-        let read = |key: &str| self.dns_inputs.get(key).map(|input| input.read(cx).value().to_string()).unwrap_or_default();
+        let read = |key: &str| {
+            self.dns_inputs
+                .get(key)
+                .map(|input| input.read(cx).value().to_string())
+                .unwrap_or_default()
+        };
         put_text(&mut dns, "listen", &read("listen"));
         put_text(&mut dns, "fake-ip-range", &read("fake-ip-range"));
         put_text(&mut dns, "fake-ip-range6", &read("fake-ip-range6"));
-        for key in ["default-nameserver", "nameserver", "fallback", "proxy-server-nameserver", "direct-nameserver", "fake-ip-filter"] {
+        for key in [
+            "default-nameserver",
+            "nameserver",
+            "fallback",
+            "proxy-server-nameserver",
+            "direct-nameserver",
+            "fake-ip-filter",
+        ] {
             put_list(&mut dns, key, &read(key));
         }
         put_policy(&mut dns, &read("nameserver-policy"));
         let mut filter = serde_yaml_ng::Mapping::new();
-        filter.insert(serde_yaml_ng::Value::String("geoip".into()), serde_yaml_ng::Value::Bool(flag("geoip")));
+        filter.insert(
+            serde_yaml_ng::Value::String("geoip".into()),
+            serde_yaml_ng::Value::Bool(flag("geoip")),
+        );
         put_text(&mut filter, "geoip-code", &read("geoip-code"));
         put_list(&mut filter, "ipcidr", &read("ipcidr"));
         put_list(&mut filter, "domain", &read("domain"));
-        dns.insert(serde_yaml_ng::Value::String("fallback-filter".into()), serde_yaml_ng::Value::Mapping(filter));
+        dns.insert(
+            serde_yaml_ng::Value::String("fallback-filter".into()),
+            serde_yaml_ng::Value::Mapping(filter),
+        );
         let mut root = serde_yaml_ng::Mapping::new();
-        root.insert(serde_yaml_ng::Value::String("dns".into()), serde_yaml_ng::Value::Mapping(dns));
+        root.insert(
+            serde_yaml_ng::Value::String("dns".into()),
+            serde_yaml_ng::Value::Mapping(dns),
+        );
         let hosts = read("hosts");
         if !hosts.trim().is_empty() {
-            root.insert(serde_yaml_ng::Value::String("hosts".into()), hosts_value(&hosts));
+            root.insert(
+                serde_yaml_ng::Value::String("hosts".into()),
+                hosts_value(&hosts),
+            );
         }
-        serde_yaml_ng::to_string(&serde_yaml_ng::Value::Mapping(root)).map_err(|_| self.say("DNS 配置无法保存", "Could not save DNS").to_string())
+        serde_yaml_ng::to_string(&serde_yaml_ng::Value::Mapping(root))
+            .map_err(|_| self.say("DNS 配置无法保存", "Could not save DNS").to_string())
     }
 
-    fn hotkey_capture(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn hotkey_capture(&self, cx: &Context<Self>) -> AnyElement {
         let recording = self.marked("hotkey-rec");
-        let shown = if self.hotkey_keys.is_empty() {
-            self.say("点击这里，然后按下快捷键", "Click here, then press the shortcut").to_string()
+        let keys = self.hotkey_keys.clone();
+        let placeholder = if recording {
+            self.say("正在录制，请按下组合键...", "Recording — press shortcut...")
         } else {
-            self.hotkey_keys.join("+")
-        };
-        div()
+            self.say("点击此处并按下快捷键", "Click here, then press shortcut")
+        }
+        .to_string();
+
+        h_flex()
             .min_h(px(36.))
             .w_full()
             .px(px(10.))
-            .rounded(px(6.))
+            .py(px(5.))
+            .gap_2()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .bg(if recording {
+                accent(cx).opacity(0.08)
+            } else {
+                card_bg(cx)
+            })
             .border_1()
-            .border_color(if recording { rgb(0x0A84FF).into() } else { line(cx) })
+            .when(recording, |el| el.border_2().border_color(accent(cx)))
+            .when(!recording, |el| el.border_color(line_strong(cx)))
             .items_center()
             .track_focus(&self.hotkey_focus)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                this.hotkey_keys.clear();
-                this.set_mark("hotkey-rec", "1");
-                this.hotkey_focus.focus(window, cx);
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.hotkey_keys.clear();
+                    this.set_mark("hotkey-rec", "1");
+                    this.hotkey_focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if !this.marked("hotkey-rec") { return; }
+                if !this.marked("hotkey-rec") {
+                    return;
+                }
                 this.hotkey_keys = hotkey_combo(&event.keystroke);
                 if this.hotkey_keys.iter().any(|key| !is_hotkey_modifier(key)) {
                     this.set_mark("hotkey-rec", "0");
                     let fn_name = this.mark_text("hotkey-fn");
                     if !fn_name.is_empty() {
                         let combo = this.hotkey_keys.join("+");
-                        let canonical = crate::hotkey::canonical_hotkey(&fn_name).unwrap_or(&fn_name).to_string();
-                        let mut lines: Vec<String> = this.snap.verge.hotkeys.iter().filter(|item| {
-                            item.split(',').next().and_then(|f| crate::hotkey::canonical_hotkey(f.trim())) != Some(&canonical)
-                        }).cloned().collect();
+                        let canonical = crate::hotkey::canonical_hotkey(&fn_name)
+                            .unwrap_or(&fn_name)
+                            .to_string();
+                        let mut lines: Vec<String> = this
+                            .snap
+                            .verge
+                            .hotkeys
+                            .iter()
+                            .filter(|item| {
+                                item.split(',')
+                                    .next()
+                                    .and_then(|f| crate::hotkey::canonical_hotkey(f.trim()))
+                                    != Some(&canonical)
+                            })
+                            .cloned()
+                            .collect();
                         lines.push(format!("{canonical},{combo}"));
-                        this.send(Cmd::PatchVergeLines { key: "hotkeys".into(), lines });
+                        this.send(Cmd::PatchVergeLines {
+                            key: "hotkeys".into(),
+                            lines,
+                        });
                     }
                 }
                 cx.notify();
             }))
-            .child(div().text_sm().child(shown))
+            .when(recording, |row| {
+                row.child(motion::pulsing_dot("hk-rec-dot", danger_color(), true))
+            })
+            .child(if keys.is_empty() {
+                div()
+                    .text_xs()
+                    .text_color(if recording { accent(cx) } else { muted(cx) })
+                    .child(placeholder)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .gap(px(4.))
+                    .items_center()
+                    .flex_wrap()
+                    .children(keys.into_iter().map(|key| kbd_pill(key, cx)))
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
-
-    fn port_row(&mut self, kind: &str, input: &gpui_kit::Entity<gpui_kit::component::input::InputState>, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn port_row(
+        &self,
+        kind: &str,
+        input: &Entity<InputState>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let shown = input.clone();
         let random_input = input.clone();
         let save_input = input.clone();
@@ -1148,143 +4056,410 @@ impl VergeApp {
         h_flex()
             .gap_2()
             .child(div().flex_1().child(Input::new(&shown).small()))
-            .child(Button::new(SharedString::from(format!("rand-{kind}"))).small().ghost().label(self.say("随机", "Random")).on_click(cx.listener(move |_, _, window, cx| {
-                set_input(&random_input, &random_port().to_string(), window, cx);
-                cx.notify();
-            })))
-            .child(Button::new(SharedString::from(format!("save-{kind}"))).loading(self.busy(&format!("port-{kind}"))).small().primary().label(self.say("保存", "Save")).on_click(cx.listener(move |this, _, _, cx| {
-                let text = save_input.read(cx).value().to_string();
-                match read_port(&text) {
-                    Some(port) => match kind_owned.as_str() {
-                        "socks" => this.request(format!("port-{kind_owned}"), Cmd::SetSocks { port, enabled: this.snap.verge.socks_enabled }),
-                        "http" => this.request(format!("port-{kind_owned}"), Cmd::SetHttp { port, enabled: this.snap.verge.http_enabled }),
-                        "redir" => this.request(format!("port-{kind_owned}"), Cmd::SetRedir { port, enabled: this.snap.verge.redir_enabled }),
-                        "tproxy" => this.request(format!("port-{kind_owned}"), Cmd::SetTproxy { port, enabled: this.snap.verge.tproxy_enabled }),
-                        _ => this.request(format!("port-{kind_owned}"), Cmd::SetMixedPort(port)),
-                    },
-                    None => this.toast(false, this.say("请输入有效端口", "Enter a valid port")),
-                }
-                cx.notify();
-            })))
+            .child(
+                Button::new(SharedString::from(format!("rand-{kind}")))
+                    .small()
+                    .ghost()
+                    .icon(IconName::Shuffle)
+                    .label(self.say("随机", "Random"))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        set_input(&random_input, &random_port().to_string(), window, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("save-{kind}")))
+                    .loading(self.busy(&format!("port-{kind}")))
+                    .small()
+                    .primary()
+                    .label(self.say("保存", "Save"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let text = save_input.read(cx).value().to_string();
+                        match read_port(&text) {
+                            Some(port) => match kind_owned.as_str() {
+                                "socks" => this.request(
+                                    format!("port-{kind_owned}"),
+                                    Cmd::SetSocks {
+                                        port,
+                                        enabled: this.snap.verge.socks_enabled,
+                                    },
+                                ),
+                                "http" => this.request(
+                                    format!("port-{kind_owned}"),
+                                    Cmd::SetHttp {
+                                        port,
+                                        enabled: this.snap.verge.http_enabled,
+                                    },
+                                ),
+                                "redir" => this.request(
+                                    format!("port-{kind_owned}"),
+                                    Cmd::SetRedir {
+                                        port,
+                                        enabled: this.snap.verge.redir_enabled,
+                                    },
+                                ),
+                                "tproxy" => this.request(
+                                    format!("port-{kind_owned}"),
+                                    Cmd::SetTproxy {
+                                        port,
+                                        enabled: this.snap.verge.tproxy_enabled,
+                                    },
+                                ),
+                                _ => this.request(
+                                    format!("port-{kind_owned}"),
+                                    Cmd::SetMixedPort(port),
+                                ),
+                            },
+                            None => {
+                                this.toast(false, this.say("请输入有效端口", "Enter a valid port"))
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
             .into_any_element()
     }
 
-    fn controller_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn controller_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let verge = self.snap.verge.clone();
         let origins = verge.cors_origins.clone();
         v_flex()
-            .gap_2()
-            .child(setting_row(
-                self.say("启用外部控制器", "Enable external controller"),
-                Switch::new("ext-controller").checked(self.controller_enabled()).on_change(cx.listener(|this, on, _, cx| {
-                    this.set_mark("controller-ready", "1");
-                    this.set_mark("controller-on", if *on { "1" } else { "0" });
-                    cx.notify();
-                })), cx))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("外部控制器监听地址", "Controller address")))
-            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.controller_input).small())).child(Button::new("copy-controller").xsmall().ghost().label(self.say("复制", "Copy")).on_click(cx.listener(|this, _, _, cx| {
-                let text = this.controller_input.read(cx).value().to_string();
-                this.copy_text(cx, &text);
-            }))))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("API 访问密钥", "API secret")))
-            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.secret_input).small())).child(Button::new("copy-secret").xsmall().ghost().label(self.say("复制", "Copy")).on_click(cx.listener(|this, _, _, cx| {
-                let text = this.secret_input.read(cx).value().to_string();
-                this.copy_text(cx, &text);
-            }))))
-            .child(Button::new("save-controller").loading(self.busy("controller")).small().primary().label(self.say("保存", "Save")).on_click(cx.listener(|this, _, _, cx| {
-                let address = this.controller_input.read(cx).value().trim().to_string();
-                let secret = this.secret_input.read(cx).value().trim().to_string();
-                this.request("controller", Cmd::SetController { address, secret, enabled: this.controller_enabled() });
-                cx.notify();
-            })))
-            .child(div().pt(px(8.)).text_sm().font_semibold().child(self.say("外部控制跨域设置", "External controller CORS")))
-            .child(setting_row(self.say("允许专用网络访问", "Allow private network"), Switch::new("cors-private").checked(self.marked("cors-private") || (!self.marked("cors-ready") && verge.cors_private)).on_change(cx.listener(|this, on, _, cx| {
-                this.set_mark("cors-ready", "1");
-                this.set_mark("cors-private", if *on { "1" } else { "0" });
-                cx.notify();
-            })), cx))
-            .child(div().text_xs().text_color(muted(cx)).child(self.say("允许的来源", "Allowed origins")))
-            .child(if origins.is_empty() {
-                div().text_xs().text_color(muted(cx)).child(self.say("还没有来源", "No origins")).into_any_element()
-            } else {
-                v_flex().gap_1().children(origins.iter().enumerate().map(|(index, origin)| {
-                    let origin = origin.clone();
-                    h_flex().justify_between().items_center().gap_2()
-                        .child(div().flex_1().text_xs().child(origin.clone()))
-                        .child(Button::new(SharedString::from(format!("cors-del-{index}"))).xsmall().danger().label(self.say("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
-                            let origins: Vec<String> = this.snap.verge.cors_origins.iter().filter(|item| *item != &origin).cloned().collect();
-                            this.request("cors", Cmd::SaveCors { private_network: this.cors_private(), origins });
-                            cx.notify();
-                        })))
-                })).into_any_element()
-            })
-            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.cors_input).small())).child(Button::new("cors-add").small().ghost().label(self.say("添加", "Add")).on_click(cx.listener(|this, _, window, cx| {
-                let origin = this.cors_input.read(cx).value().trim().to_string();
-                if origin.is_empty() || !(origin.starts_with("http://") || origin.starts_with("https://") || origin == "*") {
-                    this.toast(false, this.say("请输入有效的网址", "Enter a valid URL"));
-                } else {
-                    let mut origins = this.snap.verge.cors_origins.clone();
-                    if !origins.iter().any(|item| item == &origin) { origins.push(origin); }
-                    set_input(&this.cors_input, "", window, cx);
-                    this.request("cors", Cmd::SaveCors { private_network: this.cors_private(), origins });
-                }
-                cx.notify();
-            }))))
+            .w_full()
+            .gap_3()
+            .child(panel_group(
+                cx,
+                self.say("外部控制器", "External Controller"),
+                v_flex()
+                    .gap_2()
+                    .child(setting_row(
+                        self.say("启用外部控制器", "Enable External Controller"),
+                        Switch::new("ext-controller")
+                            .checked(self.controller_enabled())
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.set_mark("controller-ready", "1");
+                                this.set_mark("controller-on", if *on { "1" } else { "0" });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(field_label(cx, self.say("监听地址", "Controller Address")))
+                    .child(
+                        h_flex()
+                            .px(px(10.))
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.controller_input).small()))
+                            .child(
+                                Button::new("copy-controller")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .label(self.say("复制", "Copy"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let text =
+                                            this.controller_input.read(cx).value().to_string();
+                                        this.copy_text(cx, &text);
+                                    })),
+                            ),
+                    )
+                    .child(field_label(cx, self.say("API 访问密钥", "API Secret")))
+                    .child(
+                        h_flex()
+                            .px(px(10.))
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.secret_input).small()))
+                            .child(
+                                Button::new("copy-secret")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .label(self.say("复制", "Copy"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let text = this.secret_input.read(cx).value().to_string();
+                                        this.copy_text(cx, &text);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex().px(px(10.)).pt(px(4.)).justify_end().child(
+                            Button::new("save-controller")
+                                .loading(self.busy("controller"))
+                                .small()
+                                .primary()
+                                .label(self.say("保存控制器", "Save Controller"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let address =
+                                        this.controller_input.read(cx).value().trim().to_string();
+                                    let secret =
+                                        this.secret_input.read(cx).value().trim().to_string();
+                                    this.request(
+                                        "controller",
+                                        Cmd::SetController {
+                                            address,
+                                            secret,
+                                            enabled: this.controller_enabled(),
+                                        },
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            ))
+            .child(panel_group(
+                cx,
+                self.say("跨域访问 (CORS)", "External Controller CORS"),
+                v_flex()
+                    .gap_2()
+                    .child(setting_row(
+                        self.say("允许专用网络访问", "Allow Private Network"),
+                        Switch::new("cors-private")
+                            .checked(
+                                self.marked("cors-private")
+                                    || (!self.marked("cors-ready") && verge.cors_private),
+                            )
+                            .on_change(cx.listener(|this, on, _, cx| {
+                                this.set_mark("cors-ready", "1");
+                                this.set_mark("cors-private", if *on { "1" } else { "0" });
+                                cx.notify();
+                            })),
+                        cx,
+                    ))
+                    .child(field_label(cx, self.say("允许的来源", "Allowed Origins")))
+                    .child(if origins.is_empty() {
+                        div()
+                            .px(px(10.))
+                            .text_xs()
+                            .text_color(muted(cx))
+                            .child(self.say("还没有配置允许来源", "No allowed origins"))
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .gap_1()
+                            .children(origins.iter().enumerate().map(|(index, origin)| {
+                                let origin = origin.clone();
+                                h_flex()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(8.))
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .hover(|s| s.bg(hover_bg(cx)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_xs()
+                                            .text_color(ink(cx))
+                                            .text_ellipsis()
+                                            .child(origin.clone()),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("cors-del-{index}")))
+                                            .xsmall()
+                                            .danger()
+                                            .icon(IconName::Trash)
+                                            .tooltip(self.say("删除", "Delete"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let origins: Vec<String> = this
+                                                    .snap
+                                                    .verge
+                                                    .cors_origins
+                                                    .iter()
+                                                    .filter(|item| *item != &origin)
+                                                    .cloned()
+                                                    .collect();
+                                                this.request(
+                                                    "cors",
+                                                    Cmd::SaveCors {
+                                                        private_network: this.cors_private(),
+                                                        origins,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                            }))
+                            .into_any_element()
+                    })
+                    .child(
+                        h_flex()
+                            .px(px(10.))
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.cors_input).small()))
+                            .child(
+                                Button::new("cors-add")
+                                    .small()
+                                    .primary()
+                                    .icon(IconName::Plus)
+                                    .label(self.say("添加", "Add"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let origin =
+                                            this.cors_input.read(cx).value().trim().to_string();
+                                        if origin.is_empty()
+                                            || !(origin.starts_with("http://")
+                                                || origin.starts_with("https://")
+                                                || origin == "*")
+                                        {
+                                            this.toast(
+                                                false,
+                                                this.say("请输入有效的网址或 *", "Enter a valid URL or *"),
+                                            );
+                                        } else {
+                                            let mut origins = this.snap.verge.cors_origins.clone();
+                                            if !origins.iter().any(|item| item == &origin) {
+                                                origins.push(origin);
+                                            }
+                                            set_input(&this.cors_input, "", window, cx);
+                                            this.request(
+                                                "cors",
+                                                Cmd::SaveCors {
+                                                    private_network: this.cors_private(),
+                                                    origins,
+                                                },
+                                            );
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            ))
             .into_any_element()
     }
 
     fn controller_enabled(&self) -> bool {
-        if self.marked("controller-ready") { self.marked("controller-on") } else { self.snap.verge.enable_external_controller }
+        if self.marked("controller-ready") {
+            self.marked("controller-on")
+        } else {
+            self.snap.verge.enable_external_controller
+        }
     }
 
     fn cors_private(&self) -> bool {
-        if self.marked("cors-ready") { self.marked("cors-private") } else { self.snap.verge.cors_private }
+        if self.marked("cors-ready") {
+            self.marked("cors-private")
+        } else {
+            self.snap.verge.cors_private
+        }
     }
 
-    fn theme_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn theme_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_theme_form(window, cx);
-        let fields = [
-            ("primary_color", "主要颜色", "Primary"),
-            ("secondary_color", "次要颜色", "Secondary"),
-            ("primary_text", "文本主要颜色", "Primary text"),
-            ("secondary_text", "文本次要颜色", "Secondary text"),
-            ("info_color", "信息颜色", "Info"),
-            ("warning_color", "警告颜色", "Warning"),
-            ("error_color", "错误颜色", "Error"),
-            ("success_color", "成功颜色", "Success"),
-            ("font_family", "字体系列", "Font"),
+        let color_fields = [
+            ("primary_color", "主要颜色", "Primary Color"),
+            ("secondary_color", "次要颜色", "Secondary Color"),
+            ("primary_text", "文本主要颜色", "Primary Text"),
+            ("secondary_text", "文本次要颜色", "Secondary Text"),
+            ("info_color", "信息颜色", "Info Color"),
+            ("warning_color", "警告颜色", "Warning Color"),
+            ("error_color", "错误颜色", "Error Color"),
+            ("success_color", "成功颜色", "Success Color"),
         ];
-        let mut column = v_flex().gap_2();
-        for (key, zh, en) in fields {
-            let Some(input) = self.theme_inputs.get(key).cloned() else { continue };
-            column = column.child(div().text_xs().text_color(muted(cx)).child(self.say(zh, en))).child(Input::new(&input).small());
-        }
-        if let Some(css) = self.theme_css.clone() {
-            column = column
-                .child(div().text_xs().text_color(muted(cx)).child(self.say("CSS 注入", "CSS")))
-                .child(Textarea::new(&css).h(px(120.)));
-        }
-        column.child(Button::new("save-theme").loading(self.busy("theme")).small().primary().label(self.say("保存", "Save")).on_click(cx.listener(|this, _, _, cx| {
-            let read = |key: &str| this.theme_inputs.get(key).map(|input| input.read(cx).value().trim().to_string()).unwrap_or_default();
-            let theme = ThemeSetting {
-                primary_color: read("primary_color"),
-                secondary_color: read("secondary_color"),
-                primary_text: read("primary_text"),
-                secondary_text: read("secondary_text"),
-                info_color: read("info_color"),
-                warning_color: read("warning_color"),
-                error_color: read("error_color"),
-                success_color: read("success_color"),
-                font_family: read("font_family"),
-                css_injection: this.theme_css.as_ref().map(|input| input.read(cx).value().to_string()).unwrap_or_default(),
+
+        let mut color_rows = v_flex().px(px(10.)).gap_2();
+        for (key, zh, en) in color_fields {
+            let Some(input) = self.theme_inputs.get(key).cloned() else {
+                continue;
             };
-            this.request("theme", Cmd::SaveTheme(theme));
-            cx.notify();
-        }))).into_any_element()
+            let current_val = input.read(cx).value().to_string();
+            let swatch_color = parse_hex_color(&current_val);
+            color_rows = color_rows.child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(div().text_xs().text_color(muted(cx)).child(self.say(zh, en)))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .rounded(px(999.))
+                                    .flex_shrink_0()
+                                    .border_1()
+                                    .border_color(line_strong(cx))
+                                    .bg(swatch_color.unwrap_or_else(|| well_bg(cx))),
+                            )
+                            .child(div().flex_1().child(Input::new(&input).small())),
+                    ),
+            );
+        }
+
+        let font_input = self.theme_inputs.get("font_family").cloned();
+        let css_input = self.theme_css.clone();
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(panel_group(cx, self.say("主题色板 (#RRGGBB)", "Color Palette (#RRGGBB)"), color_rows))
+            .child(panel_group(
+                cx,
+                self.say("字体与自定义样式", "Typography & CSS"),
+                v_flex()
+                    .px(px(10.))
+                    .gap_2()
+                    .when_some(font_input, |col, input| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted(cx))
+                                .child(self.say("字体系列", "Font Family")),
+                        )
+                        .child(Input::new(&input).small())
+                    })
+                    .when_some(css_input, |col, css| {
+                        col.child(
+                            div()
+                                .pt(px(4.))
+                                .text_xs()
+                                .text_color(muted(cx))
+                                .child(self.say("CSS 注入", "CSS Injection")),
+                        )
+                        .child(Textarea::new(&css).h(px(120.)))
+                    }),
+            ))
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("save-theme")
+                        .loading(self.busy("theme"))
+                        .small()
+                        .primary()
+                        .label(self.say("保存主题", "Save Theme"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let read = |key: &str| {
+                                this.theme_inputs
+                                    .get(key)
+                                    .map(|input| input.read(cx).value().trim().to_string())
+                                    .unwrap_or_default()
+                            };
+                            let theme = ThemeSetting {
+                                primary_color: read("primary_color"),
+                                secondary_color: read("secondary_color"),
+                                primary_text: read("primary_text"),
+                                secondary_text: read("secondary_text"),
+                                info_color: read("info_color"),
+                                warning_color: read("warning_color"),
+                                error_color: read("error_color"),
+                                success_color: read("success_color"),
+                                font_family: read("font_family"),
+                                css_injection: this
+                                    .theme_css
+                                    .as_ref()
+                                    .map(|input| input.read(cx).value().to_string())
+                                    .unwrap_or_default(),
+                            };
+                            this.request("theme", Cmd::SaveTheme(theme));
+                            cx.notify();
+                        })),
+                ),
+            )
+            .into_any_element()
     }
 
     fn ensure_theme_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked("theme-ready") { return; }
+        if self.marked("theme-ready") {
+            return;
+        }
         let theme = self.snap.verge.theme.clone();
         let values = [
             ("primary_color", theme.primary_color),
@@ -1300,7 +4475,7 @@ impl VergeApp {
         self.theme_inputs.clear();
         for (key, value) in values {
             let input = cx.new(|cx| {
-                let mut state = gpui_kit::component::input::InputState::new(window, cx);
+                let mut state = InputState::new(window, cx);
                 state.set_value(value, window, cx);
                 state
             });
@@ -1308,39 +4483,98 @@ impl VergeApp {
         }
         let css = theme.css_injection;
         self.theme_css = Some(cx.new(|cx| {
-            let mut state = gpui_kit::component::input::TextareaState::new(window, cx);
+            let mut state = TextareaState::new(window, cx);
             state.set_value(css, window, cx);
             state
         }));
         self.set_mark("theme-ready", "1");
     }
 
-    fn core_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn core_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let verge = self.snap.verge.clone();
         v_flex()
-            .gap_2()
-            .child(div().text_xs().text_color(muted(cx)).child(format!("{} {}", self.say("当前内核：", "Current core:"), verge.clash_core)))
-            .child(self.text_choices(cx, "clash_core", &verge.clash_core, &[
-                ("core-release", "Mihomo (正式版)", "verge-mihomo"),
-                ("core-alpha", "Mihomo Alpha (预览版)", "verge-mihomo-alpha"),
-            ]))
-            .child(h_flex().gap_2()
-                .child(Button::new("upgrade-core").loading(self.busy("upgrade")).small().primary().label(self.say("升级内核", "Upgrade core")).on_click(cx.listener(|this, _, _, cx| {
-                    this.request("upgrade", Cmd::UpgradeCore);
-                    cx.notify();
-                })))
-                .child(Button::new("restart-core").loading(self.busy("core-restart")).small().ghost().label(self.say("重启内核", "Restart core")).on_click(cx.listener(|this, _, _, cx| {
-                    this.request("core-restart", Cmd::RestartCore);
-                    cx.notify();
-                })))
-                .when(cfg!(windows), |this| this.child(Button::new("open-uwp").loading(self.busy("uwp")).small().ghost().label(self.say("UWP 工具", "UWP tool")).on_click(cx.listener(|this, _, _, cx| {
-                    this.request("uwp", Cmd::OpenUwp);
-                    cx.notify();
-                })))))
+            .w_full()
+            .gap_3()
+            .child(panel_group(
+                cx,
+                self.say("内核版本", "Core Variant"),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .px(px(10.))
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted(cx))
+                                    .child(self.say("当前使用内核", "Active Core")),
+                            )
+                            .child(status_pill(verge.clash_core.clone(), accent(cx))),
+                    )
+                    .child(self.text_choices(
+                        cx,
+                        "clash_core",
+                        &verge.clash_core,
+                        &[
+                            ("core-release", "Mihomo (正式版)", "Mihomo (Release)", "verge-mihomo"),
+                            (
+                                "core-alpha",
+                                "Mihomo Alpha (预览版)",
+                                "Mihomo Alpha (Preview)",
+                                "verge-mihomo-alpha",
+                            ),
+                        ],
+                    )),
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("upgrade-core")
+                            .loading(self.busy("upgrade"))
+                            .small()
+                            .primary()
+                            .icon(IconName::Download)
+                            .label(self.say("升级内核", "Upgrade Core"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request("upgrade", Cmd::UpgradeCore);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("restart-core")
+                            .loading(self.busy("core-restart"))
+                            .small()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .label(self.say("重启内核", "Restart Core"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request("core-restart", Cmd::RestartCore);
+                                cx.notify();
+                            })),
+                    )
+                    .when(cfg!(windows), |this| {
+                        this.child(
+                            Button::new("open-uwp")
+                                .loading(self.busy("uwp"))
+                                .small()
+                                .ghost()
+                                .icon(IconName::Wrench)
+                                .label(self.say("UWP 回环工具", "UWP Loopback Tool"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request("uwp", Cmd::OpenUwp);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
-    fn iface_panel(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn iface_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if !self.marked("iface-asked") {
             self.set_mark("iface-asked", "1");
             self.send(Cmd::ListIfaces);
@@ -1348,22 +4582,45 @@ impl VergeApp {
         let v6 = self.iface_v6;
         let rows = self.ifaces.clone();
         v_flex()
-            .gap_2()
-            .child(h_flex().justify_between().items_center()
-                .child(Button::new("iface-family").xsmall().ghost().label(if v6 { "IPv4" } else { "IPv6" }).on_click(cx.listener(|this, _, _, cx| {
-                    this.iface_v6 = !this.iface_v6;
-                    cx.notify();
-                })))
-                .child(Button::new("iface-refresh").xsmall().ghost().label(self.say("刷新", "Refresh")).on_click(cx.listener(|this, _, _, cx| {
-                    this.send(Cmd::ListIfaces);
-                    cx.notify();
-                }))))
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(segmented_tabs(
+                        "iface-family-tabs",
+                        vec!["IPv4".into(), "IPv6".into()],
+                        if v6 { 1 } else { 0 },
+                        cx.listener(|this, idx: &usize, _, cx| {
+                            this.iface_v6 = *idx == 1;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        Button::new("iface-refresh")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .label(self.say("刷新", "Refresh"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.send(Cmd::ListIfaces);
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(if rows.is_empty() {
-                div().text_xs().text_color(muted(cx)).child(self.say("暂无网络接口", "No network interfaces")).into_any_element()
+                div()
+                    .py(px(16.))
+                    .text_center()
+                    .text_xs()
+                    .text_color(muted(cx))
+                    .child(self.say("暂无网络接口", "No network interfaces found"))
+                    .into_any_element()
             } else {
                 let mut cards = Vec::new();
-                let ip_label = self.say("IP 地址", "IP address").to_string();
-                let mac_label = self.say("MAC 地址", "MAC address").to_string();
+                let ip_label = self.say("IP 地址", "IP Address").to_string();
+                let mac_label = self.say("MAC 地址", "MAC Address").to_string();
                 for row in rows {
                     let addrs = if v6 { row.v6.clone() } else { row.v4.clone() };
                     let mut lines = Vec::new();
@@ -1374,24 +4631,48 @@ impl VergeApp {
                     let id = format!("{}-mac", row.name);
                     let mac = row.mac.clone();
                     lines.push(self.iface_line(cx, &id, &mac_label, &mac));
-                    cards.push(v_flex().gap_1().child(div().text_sm().font_semibold().child(row.name.clone())).children(lines).into_any_element());
+                    cards.push(panel_group(cx, row.name.clone(), v_flex().gap_1().children(lines)));
                 }
                 v_flex().gap_2().children(cards).into_any_element()
             })
             .into_any_element()
     }
 
-    fn iface_line(&mut self, cx: &mut Context<Self>, id: &str, label: &str, value: &str) -> gpui_kit::AnyElement {
+    fn iface_line(
+        &self,
+        cx: &Context<Self>,
+        id: &str,
+        label: &str,
+        value: &str,
+    ) -> AnyElement {
         let value_owned = value.to_string();
         let copy_value = value_owned.clone();
         let id = id.to_string();
-        h_flex().justify_between().items_center().gap_2()
+        h_flex()
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .hover(|s| s.bg(hover_bg(cx)))
             .child(div().text_xs().text_color(muted(cx)).child(label.to_string()))
-            .child(h_flex().gap_1().items_center()
-                .child(div().text_xs().child(value_owned))
-                .child(Button::new(SharedString::from(format!("copy-iface-{id}"))).xsmall().ghost().label(self.say("复制", "Copy")).on_click(cx.listener(move |this, _, _, cx| {
-                    this.copy_text(cx, &copy_value);
-                }))))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_xs().font_medium().text_color(ink(cx)).child(value_owned))
+                    .child(
+                        Button::new(SharedString::from(format!("copy-iface-{id}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Copy)
+                            .tooltip(self.say("复制", "Copy"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_text(cx, &copy_value);
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1407,7 +4688,11 @@ impl VergeApp {
 
     fn clash_env_text(&self) -> String {
         let verge = &self.snap.verge;
-        let ip = if verge.proxy_host.trim().is_empty() { "127.0.0.1" } else { verge.proxy_host.trim() };
+        let ip = if verge.proxy_host.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            verge.proxy_host.trim()
+        };
         let http = format!("http://{ip}:{}", verge.mixed_port);
         let socks = format!("socks5://{ip}:{}", verge.mixed_port);
         match verge.env_type.as_str() {
@@ -1419,37 +4704,183 @@ impl VergeApp {
         }
     }
 
-
-    fn tray_icon_button(&mut self, cx: &mut Context<Self>, kind: &str, zh: &str, en: &str, enabled: bool) -> gpui_kit::AnyElement {
+    fn tray_icon_button(
+        &self,
+        cx: &Context<Self>,
+        kind: &str,
+        zh: &str,
+        en: &str,
+        enabled: bool,
+    ) -> AnyElement {
         let kind_owned = kind.to_string();
         let key = match kind {
             "sysproxy" => "sysproxy_tray_icon",
             "tun" => "tun_tray_icon",
             _ => "common_tray_icon",
-        }.to_string();
-        let label = if enabled { self.say("清除", "Clear") } else { self.say("浏览", "Browse") };
-        setting_row(self.say(zh, en), Button::new(SharedString::from(format!("tray-icon-{kind_owned}"))).xsmall().ghost().label(label).on_click(cx.listener(move |this, _, _, cx| {
-            if enabled {
-                this.send(Cmd::PatchVergeBool { key: key.clone(), on: false });
-            } else if let Some(path) = crate::bridge::pick_file(this.say("选择托盘图标", "Choose a tray icon")) {
-                match crate::tray::install_custom_icon(&kind_owned, &path) {
-                    Ok(()) => this.send(Cmd::PatchVergeBool { key: key.clone(), on: true }),
-                    Err(error) => this.toast(false, error),
-                }
-            }
-            cx.notify();
-        })), cx)
+        }
+        .to_string();
+        let label = if enabled {
+            self.say("清除", "Clear")
+        } else {
+            self.say("浏览", "Browse")
+        };
+        setting_row(
+            self.say(zh, en),
+            Button::new(SharedString::from(format!("tray-icon-{kind_owned}")))
+                .xsmall()
+                .ghost()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if enabled {
+                        this.send(Cmd::PatchVergeBool {
+                            key: key.clone(),
+                            on: false,
+                        });
+                    } else if let Some(path) = crate::bridge::pick_file(
+                        this.say("选择托盘图标", "Choose a tray icon"),
+                    ) {
+                        match crate::tray::install_custom_icon(&kind_owned, &path) {
+                            Ok(()) => this.send(Cmd::PatchVergeBool {
+                                key: key.clone(),
+                                on: true,
+                            }),
+                            Err(error) => this.toast(false, error),
+                        }
+                    }
+                    cx.notify();
+                })),
+            cx,
+        )
+    }
+
+    fn hotkey_label<'a>(&self, func: &'a str) -> &'a str {
+        match crate::hotkey::canonical_hotkey(func).unwrap_or(func) {
+            "clash_mode_rule" => self.say("规则模式", "Rule Mode"),
+            "clash_mode_global" => self.say("全局模式", "Global Mode"),
+            "clash_mode_direct" => self.say("直连模式", "Direct Mode"),
+            "open_or_close_dashboard" => self.say("打开/关闭面板", "Toggle Dashboard"),
+            "toggle_system_proxy" => self.say("系统代理", "System Proxy"),
+            "toggle_tun_mode" => self.say("TUN 模式", "TUN Mode"),
+            "entry_lightweight_mode" => self.say("轻量模式", "Lite Mode"),
+            "reactivate_profiles" => self.say("重新激活订阅", "Reactivate Profiles"),
+            other => other,
+        }
     }
 }
 
-fn dir_button(id: &str, kind: DirKind, cx: &mut Context<VergeApp>) -> gpui_kit::AnyElement {
-    Button::new(SharedString::from(id.to_string())).xsmall().ghost().label("打开").on_click(cx.listener(move |this, _, _, cx| {
-        this.send(Cmd::OpenDir(kind));
-        cx.notify();
-    })).into_any_element()
+fn row_divider(cx: &App) -> AnyElement {
+    div()
+        .w_full()
+        .h(px(1.))
+        .my(px(4.))
+        .bg(line(cx).opacity(0.65))
+        .into_any_element()
 }
+
+fn field_label(cx: &App, label: &str) -> AnyElement {
+    div()
+        .px(px(10.))
+        .pt(px(4.))
+        .text_xs()
+        .font_medium()
+        .text_color(muted(cx))
+        .child(label.to_string())
+        .into_any_element()
+}
+
+fn panel_group(cx: &App, title: impl Into<SharedString>, body: impl IntoElement) -> AnyElement {
+    v_flex()
+        .w_full()
+        .gap_2()
+        .py(px(10.))
+        .rounded(px(10.))
+        .bg(well_bg(cx).opacity(0.65))
+        .border_1()
+        .border_color(line(cx))
+        .child(
+            div()
+                .px(px(12.))
+                .text_xs()
+                .font_semibold()
+                .text_color(muted(cx))
+                .child(title.into()),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+fn kbd_pill(text: String, cx: &App) -> AnyElement {
+    div()
+        .px(px(7.))
+        .py(px(2.))
+        .rounded(px(5.))
+        .bg(card_bg(cx))
+        .border_1()
+        .border_color(line_strong(cx))
+        .shadow_xs()
+        .text_xs()
+        .font_semibold()
+        .text_color(ink(cx))
+        .child(text)
+        .into_any_element()
+}
+
+fn parse_hex_color(text: &str) -> Option<Hsla> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let raw = u32::from_str_radix(hex, 16).ok()?;
+    Some(rgb(raw).into())
+}
+
+fn matches_platform(platform: Option<&'static str>) -> bool {
+    match platform {
+        None => true,
+        Some("windows") => cfg!(windows),
+        Some("unix") => cfg!(not(windows)),
+        Some("linux") => cfg!(target_os = "linux"),
+        _ => true,
+    }
+}
+
+fn search_settings_catalog(query: &str) -> Vec<&'static SearchEntry> {
+    let words: Vec<String> = query
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, usize, &'static SearchEntry)> = SETTINGS_CATALOG
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| matches_platform(entry.platform))
+        .filter_map(|(order, entry)| {
+            let names = format!("{} {}", entry.zh, entry.en).to_lowercase();
+            let extra = format!(
+                "{} {} {} {} {}",
+                entry.section_zh, entry.section_en, entry.path_zh, entry.path_en, entry.keywords
+            )
+            .to_lowercase();
+            if !words.iter().all(|w| names.contains(w) || extra.contains(w)) {
+                return None;
+            }
+            let score = words.iter().filter(|w| names.contains(w.as_str())).count();
+            Some((score, order, entry))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
 fn random_port() -> u16 {
-    let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|item| item.subsec_nanos()).unwrap_or(1);
+    let tick = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|item| item.subsec_nanos())
+        .unwrap_or(1);
     for step in 0..32u32 {
         let port = 1025 + ((tick.wrapping_add(step.wrapping_mul(97))) % (65535 - 1024));
         if std::net::TcpListener::bind(("127.0.0.1", port as u16)).is_ok() {
@@ -1466,94 +4897,159 @@ fn read_port(text: &str) -> Option<u16> {
     }
 }
 
-fn hotkey_label(func: &str) -> &str {
-    match crate::hotkey::canonical_hotkey(func).unwrap_or(func) {
-        "clash_mode_rule" => "规则模式",
-        "clash_mode_global" => "全局模式",
-        "clash_mode_direct" => "直连模式",
-        "open_or_close_dashboard" => "打开/关闭面板",
-        "toggle_system_proxy" => "系统代理",
-        "toggle_tun_mode" => "TUN 模式",
-        "entry_lightweight_mode" => "轻量模式",
-        "reactivate_profiles" => "重新激活订阅",
-        other => other,
-    }
-}
-
 fn put_text(map: &mut serde_yaml_ng::Mapping, key: &str, value: &str) {
     let value = value.trim();
     if !value.is_empty() {
-        map.insert(serde_yaml_ng::Value::String(key.into()), serde_yaml_ng::Value::String(value.into()));
+        map.insert(
+            serde_yaml_ng::Value::String(key.into()),
+            serde_yaml_ng::Value::String(value.into()),
+        );
     }
 }
 
 fn put_list(map: &mut serde_yaml_ng::Mapping, key: &str, value: &str) {
-    let items: Vec<serde_yaml_ng::Value> = value.split([',', '\n']).map(str::trim).filter(|item| !item.is_empty()).map(|item| serde_yaml_ng::Value::String(item.into())).collect();
+    let items: Vec<serde_yaml_ng::Value> = value
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| serde_yaml_ng::Value::String(item.into()))
+        .collect();
     if !items.is_empty() {
-        map.insert(serde_yaml_ng::Value::String(key.into()), serde_yaml_ng::Value::Sequence(items));
+        map.insert(
+            serde_yaml_ng::Value::String(key.into()),
+            serde_yaml_ng::Value::Sequence(items),
+        );
     }
 }
 
 fn put_policy(map: &mut serde_yaml_ng::Mapping, value: &str) {
     let mut policy = serde_yaml_ng::Mapping::new();
     for item in value.split([';', '\n']) {
-        let Some((domain, servers)) = item.split_once('=') else { continue; };
-        let servers: Vec<serde_yaml_ng::Value> = servers.split(',').map(str::trim).filter(|item| !item.is_empty()).map(|item| serde_yaml_ng::Value::String(item.into())).collect();
+        let Some((domain, servers)) = item.split_once('=') else {
+            continue;
+        };
+        let servers: Vec<serde_yaml_ng::Value> = servers
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| serde_yaml_ng::Value::String(item.into()))
+            .collect();
         if !domain.trim().is_empty() && !servers.is_empty() {
-            policy.insert(serde_yaml_ng::Value::String(domain.trim().into()), serde_yaml_ng::Value::Sequence(servers));
+            policy.insert(
+                serde_yaml_ng::Value::String(domain.trim().into()),
+                serde_yaml_ng::Value::Sequence(servers),
+            );
         }
     }
     if !policy.is_empty() {
-        map.insert(serde_yaml_ng::Value::String("nameserver-policy".into()), serde_yaml_ng::Value::Mapping(policy));
+        map.insert(
+            serde_yaml_ng::Value::String("nameserver-policy".into()),
+            serde_yaml_ng::Value::Mapping(policy),
+        );
     }
 }
 
 fn hosts_value(value: &str) -> serde_yaml_ng::Value {
     let mut map = serde_yaml_ng::Mapping::new();
     for item in value.split([',', '\n']) {
-        let Some((host, ip)) = item.split_once('=') else { continue; };
+        let Some((host, ip)) = item.split_once('=') else {
+            continue;
+        };
         if !host.trim().is_empty() && !ip.trim().is_empty() {
-            map.insert(serde_yaml_ng::Value::String(host.trim().into()), serde_yaml_ng::Value::String(ip.trim().into()));
+            map.insert(
+                serde_yaml_ng::Value::String(host.trim().into()),
+                serde_yaml_ng::Value::String(ip.trim().into()),
+            );
         }
     }
     serde_yaml_ng::Value::Mapping(map)
 }
 
 fn dns_text(value: &serde_yaml_ng::Value, key: &str, default: &str) -> String {
-    value.get(key).and_then(|item| item.as_str()).filter(|item| !item.is_empty()).unwrap_or(default).to_string()
+    value
+        .get(key)
+        .and_then(|item| item.as_str())
+        .filter(|item| !item.is_empty())
+        .unwrap_or(default)
+        .to_string()
 }
 
 fn dns_bool(value: &serde_yaml_ng::Value, key: &str, default: bool) -> bool {
-    value.get(key).and_then(|item| item.as_bool()).unwrap_or(default)
+    value
+        .get(key)
+        .and_then(|item| item.as_bool())
+        .unwrap_or(default)
 }
 
 fn dns_list(value: &serde_yaml_ng::Value, key: &str) -> String {
-    value.get(key).and_then(|item| item.as_sequence()).map(|seq| seq.iter().filter_map(|item| item.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+    value
+        .get(key)
+        .and_then(|item| item.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|item| item.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
 }
 
 fn dns_policy(value: &serde_yaml_ng::Value) -> String {
-    value.get("nameserver-policy").and_then(|item| item.as_mapping()).map(|map| {
-        map.iter().map(|(domain, servers)| {
-            let domain = domain.as_str().unwrap_or("");
-            let servers = servers.as_sequence().map(|seq| seq.iter().filter_map(|item| item.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_else(|| servers.as_str().unwrap_or("").to_string());
-            format!("{domain}={servers}")
-        }).collect::<Vec<_>>().join("; ")
-    }).unwrap_or_default()
+    value
+        .get("nameserver-policy")
+        .and_then(|item| item.as_mapping())
+        .map(|map| {
+            map.iter()
+                .map(|(domain, servers)| {
+                    let domain = domain.as_str().unwrap_or("");
+                    let servers = servers
+                        .as_sequence()
+                        .map(|seq| {
+                            seq.iter()
+                                .filter_map(|item| item.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_else(|| servers.as_str().unwrap_or("").to_string());
+                    format!("{domain}={servers}")
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default()
 }
 
 fn dns_hosts(value: &serde_yaml_ng::Value) -> String {
-    value.as_mapping().map(|map| map.iter().filter_map(|(host, ip)| Some(format!("{}={}", host.as_str()?, ip.as_str()?))).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+    value
+        .as_mapping()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(host, ip)| Some(format!("{}={}", host.as_str()?, ip.as_str()?)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
 }
 
 fn hotkey_combo(stroke: &Keystroke) -> Vec<String> {
     let mut keys = Vec::new();
-    if stroke.modifiers.control { keys.push("Ctrl".into()); }
-    if stroke.modifiers.alt { keys.push("Alt".into()); }
-    if stroke.modifiers.shift { keys.push("Shift".into()); }
-    if stroke.modifiers.platform { keys.push("Win".into()); }
+    if stroke.modifiers.control {
+        keys.push("Ctrl".into());
+    }
+    if stroke.modifiers.alt {
+        keys.push("Alt".into());
+    }
+    if stroke.modifiers.shift {
+        keys.push("Shift".into());
+    }
+    if stroke.modifiers.platform {
+        keys.push("Win".into());
+    }
     let raw = stroke.key.to_ascii_lowercase();
     let name = match raw.as_str() {
-        "control" | "ctrl" | "alt" | "shift" | "meta" | "os" | "super" | "win" | "cmd" => String::new(),
+        "control" | "ctrl" | "alt" | "shift" | "meta" | "os" | "super" | "win" | "cmd" => {
+            String::new()
+        }
         " " | "space" => "Space".into(),
         "escape" | "esc" => "Esc".into(),
         "enter" | "return" => "Enter".into(),
@@ -1568,14 +5064,15 @@ fn hotkey_combo(stroke: &Keystroke) -> Vec<String> {
         other if other.len() == 1 => other.to_uppercase(),
         other => other.to_uppercase(),
     };
-    if !name.is_empty() { keys.push(name); }
+    if !name.is_empty() {
+        keys.push(name);
+    }
     keys
 }
 
 fn is_hotkey_modifier(key: &str) -> bool {
     matches!(key, "Ctrl" | "Alt" | "Shift" | "Win")
 }
-
 
 fn default_web_uis() -> Vec<String> {
     vec![
@@ -1585,19 +5082,36 @@ fn default_web_uis() -> Vec<String> {
     ]
 }
 
-fn expand_web_ui(template: &str, controller: &str, secret: &str) -> Result<String, String> {
+fn expand_web_ui(
+    template: &str,
+    controller: &str,
+    secret: &str,
+    english: bool,
+) -> Result<String, String> {
     let mut url = template.trim().replace("%host", "127.0.0.1");
     if url.contains("%port") || url.contains("%secret") {
         let controller = controller.trim();
         if controller.is_empty() {
-            return Err("内核连接信息暂不可用".into());
+            return Err(if english {
+                "Core controller info is unavailable".into()
+            } else {
+                "内核连接信息暂不可用".into()
+            });
         }
         let Some((_, port)) = controller.split_once(':') else {
-            return Err(format!("内核服务地址“{controller}”无效"));
+            return Err(if english {
+                format!("Invalid controller address \"{controller}\"")
+            } else {
+                format!("内核服务地址“{controller}”无效")
+            });
         };
         let port = port.trim();
         if port.is_empty() {
-            return Err(format!("内核服务地址“{controller}”无效"));
+            return Err(if english {
+                format!("Invalid controller address \"{controller}\"")
+            } else {
+                format!("内核服务地址“{controller}”无效")
+            });
         }
         url = url.replace("%port", port);
         url = url.replace("%secret", &encode_uri_component(secret));
@@ -1608,8 +5122,13 @@ fn expand_web_ui(template: &str, controller: &str, secret: &str) -> Result<Strin
 fn encode_uri_component(text: &str) -> String {
     let mut out = String::new();
     for byte in text.as_bytes() {
-        let keep = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')');
-        if keep { out.push(*byte as char); } else { out.push_str(&format!("%{byte:02X}")); }
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')');
+        if keep {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
     }
     out
 }

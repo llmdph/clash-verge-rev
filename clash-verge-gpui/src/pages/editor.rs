@@ -1,15 +1,21 @@
 use crate::style::*;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{Context, IntoElement, ParentElement, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement, SharedString, Window,
+    div, px,
+};
 use serde_yaml_ng::{Mapping, Value};
 
 use crate::app::{VergeApp, set_input};
 use crate::model::*;
-use crate::widgets::{card_bg, line, muted};
+use crate::widgets::{
+    accent, card_bg, hover_bg, ink, line, muted, proto_badge, segmented_tabs, subtle,
+    warning_color, well_bg,
+};
 
 const RULE_TYPES: &[&str] = &[
     "DOMAIN",
@@ -194,7 +200,7 @@ impl VergeApp {
         second: &str,
         third: &str,
         first: &str,
-    ) -> gpui_kit::AnyElement {
+    ) -> AnyElement {
         let kind = self.mark_text("profile-editor");
         let merge = self.mark_text("editor-shape") == "merge";
         let bucket = {
@@ -223,57 +229,81 @@ impl VergeApp {
         };
         let has_policies = !policies.is_empty();
         let no_resolve = kind == "rules" && no_resolve_type(picked);
-        v_flex()
-            .flex_1()
-            .overflow_y_scrollbar()
+        let editing_idx = self.mark_text("editor-edit");
+        let is_editing = !editing_idx.is_empty();
+        let bucket_idx = match bucket.as_str() {
+            "append" => 1,
+            "delete" => 2,
+            _ => 0,
+        };
+        let (prepend_tab, append_tab) = match kind_owned.as_str() {
+            "nodes" => (
+                self.say("前置代理节点", "Prepend Proxy"),
+                self.say("后置代理节点", "Append Proxy"),
+            ),
+            "groups" => (
+                self.say("前置代理组", "Prepend Group"),
+                self.say("后置代理组", "Append Group"),
+            ),
+            _ => (
+                self.say("前置规则", "Prepend Rule"),
+                self.say("后置规则", "Append Rule"),
+            ),
+        };
+        let delete_tab = self.say("删除项", "Delete");
+        let bucket_labels = vec![
+            SharedString::from(format!("{prepend_tab} ({})", self.editor_primary.len())),
+            SharedString::from(format!("{append_tab} ({})", self.editor_extra.len())),
+            SharedString::from(format!("{delete_tab} ({})", self.editor_removed.len())),
+        ];
+
+        let form_box = v_flex()
+            .w_full()
             .gap_2()
-            .child(div().text_sm().font_semibold().child(title.to_string()))
-            .when(merge, |this| {
-                let bucket = bucket.clone();
+            .p(px(12.))
+            .rounded(px(10.))
+            .bg(well_bg(cx))
+            .border_1()
+            .border_color(line(cx))
+            .when(is_editing, |this| {
+                let edit_label = if self.en() {
+                    format!("Editing item #{editing_idx}")
+                } else {
+                    format!("正在编辑第 {editing_idx} 项")
+                };
                 this.child(
                     h_flex()
-                        .gap_1()
-                        .children(["primary", "append", "delete"].into_iter().map(|id| {
-                            let label = match id {
-                                "append" => self.say("添加后置规则", "Append Rule"),
-                                "delete" => self.say("删除", "Delete"),
-                                _ => self.say("添加前置规则", "Prepend Rule"),
-                            };
-                            let label = if kind_owned == "nodes" {
-                                match id {
-                                    "append" => self.say("添加后置代理节点", "Append Proxy"),
-                                    "delete" => self.say("删除", "Delete"),
-                                    _ => self.say("添加前置代理节点", "Prepend Proxy"),
-                                }
-                            } else if kind_owned == "groups" {
-                                match id {
-                                    "append" => self.say("添加后置代理组", "Append Group"),
-                                    "delete" => self.say("删除", "Delete"),
-                                    _ => self.say("添加前置代理组", "Prepend Group"),
-                                }
-                            } else {
-                                label
-                            };
-                            let selected = bucket == id;
-                            let id = id.to_string();
-                            let mut button = Button::new(SharedString::from(format!("bucket-{id}")))
-                                .xsmall()
-                                .label(label);
-                            button = if selected { button.primary() } else { button.ghost() };
-                            button.on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_mark("editor-bucket", id.clone());
-                                cx.notify();
-                            }))
-                        })),
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(warning_color().opacity(0.12))
+                        .border_1()
+                        .border_color(warning_color().opacity(0.32))
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::new(IconName::Pencil).xsmall().text_color(warning_color()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(warning_color())
+                                .child(edit_label),
+                        ),
                 )
             })
-            .child(div().text_xs().text_color(muted(cx)).child(if kind == "rules" {
-                self.say("规则类型", "Rule Type").to_string()
-            } else if kind == "groups" {
-                self.say("代理组类型", "Group Type").to_string()
-            } else {
-                self.say("类型", "Type").to_string()
-            }))
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(muted(cx))
+                    .child(if kind == "rules" {
+                        self.say("规则类型", "Rule Type").to_string()
+                    } else if kind == "groups" {
+                        self.say("代理组类型", "Group Type").to_string()
+                    } else {
+                        self.say("节点类型", "Proxy Type").to_string()
+                    }),
+            )
             .child(h_flex().gap_1().flex_wrap().children(types.iter().map(|item| {
                 let selected = picked == *item;
                 let item = (*item).to_string();
@@ -288,22 +318,35 @@ impl VergeApp {
                 }))
             })))
             .when(!first.is_empty(), |this| {
-                this.child(div().text_xs().text_color(muted(cx)).child(first.to_string()))
-                    .child(Input::new(&self.edit_a).small())
+                this.child(
+                    v_flex()
+                        .gap(px(3.))
+                        .child(div().text_xs().font_medium().text_color(muted(cx)).child(first.to_string()))
+                        .child(Input::new(&self.edit_a).small()),
+                )
             })
             .when(show_content && !second.is_empty(), |this| {
                 this.child(
-                    div()
-                        .text_xs()
-                        .text_color(muted(cx))
-                        .whitespace_normal()
-                        .child(second.to_string()),
+                    v_flex()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(muted(cx))
+                                .whitespace_normal()
+                                .child(second.to_string()),
+                        )
+                        .child(Input::new(&self.edit_b).small()),
                 )
-                .child(Input::new(&self.edit_b).small())
             })
             .when(!third.is_empty(), |this| {
-                this.child(div().text_xs().text_color(muted(cx)).child(third.to_string()))
-                    .child(Input::new(&self.edit_c).small())
+                this.child(
+                    v_flex()
+                        .gap(px(3.))
+                        .child(div().text_xs().font_medium().text_color(muted(cx)).child(third.to_string()))
+                        .child(Input::new(&self.edit_c).small()),
+                )
             })
             .when(has_policies, |this| {
                 this.child(
@@ -311,7 +354,7 @@ impl VergeApp {
                         .gap_1()
                         .flex_wrap()
                         .children(policies.into_iter().enumerate().map(|(index, name)| {
-                            let mut button = Button::new(SharedString::from(format!("policy-{index}")))
+                            let button = Button::new(SharedString::from(format!("policy-{index}")))
                                 .xsmall()
                                 .ghost()
                                 .label(name.clone());
@@ -328,17 +371,56 @@ impl VergeApp {
                     .xsmall()
                     .label(self.say("跳过 DNS 解析", "No Resolve"));
                 button = if on { button.primary() } else { button.ghost() };
-                this.child(button.on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_mark("rule-resolve");
-                    cx.notify();
-                })))
+                this.child(
+                    h_flex().child(button.on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_mark("rule-resolve");
+                        cx.notify();
+                    }))),
+                )
             })
             .when(kind == "groups", |this| this.child(self.group_fields(cx)))
             .when(kind == "groups", |this| this.child(self.group_toggles(cx)))
             .when(kind == "nodes", |this| this.child(self.node_fields(cx)))
             .when(kind == "nodes", |this| this.child(self.node_toggles(cx)))
-            .child(self.editor_actions(merge, &kind, cx))
-            .child(self.editor_list(rows, cx))
+            .child(div().w_full().h(px(1.)).my(px(2.)).bg(line(cx).opacity(0.65)))
+            .child(self.editor_actions(merge, &kind, cx));
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(ink(cx))
+                            .child(title.to_string()),
+                    )
+                    .when(merge, |row| {
+                        row.child(segmented_tabs(
+                            "editor-bucket-tabs",
+                            bucket_labels,
+                            bucket_idx,
+                            cx.listener(|this, idx: &usize, _, cx| {
+                                let next = match *idx {
+                                    1 => "append",
+                                    2 => "delete",
+                                    _ => "primary",
+                                };
+                                this.set_mark("editor-bucket", next);
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            )
+            .child(form_box)
+            .child(self.editor_list(rows, &kind, &bucket, cx))
             .into_any_element()
     }
 
@@ -366,9 +448,9 @@ impl VergeApp {
         }))
     }
 
-    fn editor_actions(&mut self, merge: bool, kind: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn editor_actions(&self, merge: bool, kind: &str, cx: &Context<Self>) -> impl IntoElement {
         let kind_owned = kind.to_string();
-        let mut row = h_flex().gap_2().flex_wrap();
+        let mut left = h_flex().gap_2().flex_wrap().items_center();
         if !self.mark_text("editor-edit").is_empty() {
             let update_label = match kind {
                 "nodes" => self.say("更新代理节点", "Update Proxy"),
@@ -377,20 +459,26 @@ impl VergeApp {
             };
             let bucket = self.mark_text("editor-edit-bucket");
             let bucket = if bucket.is_empty() { "primary".to_string() } else { bucket };
-            row = row.child(self.add_button("editor-update", update_label, &bucket, kind_owned.clone(), cx));
-            row = row.child(Button::new("editor-cancel-edit").xsmall().ghost().label(self.say("取消编辑", "Cancel")).on_click(cx.listener(|this, _, window, cx| {
-                this.set_mark("editor-edit", "");
-                this.set_mark("editor-edit-bucket", "");
-                set_input(&this.edit_a, "", window, cx);
-                set_input(&this.edit_b, "", window, cx);
-                set_input(&this.edit_c, "", window, cx);
-                cx.notify();
-            })));
+            left = left.child(self.add_button("editor-update", update_label, &bucket, kind_owned.clone(), cx));
+            left = left.child(
+                Button::new("editor-cancel-edit")
+                    .xsmall()
+                    .ghost()
+                    .label(self.say("取消编辑", "Cancel Edit"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_mark("editor-edit", "");
+                        this.set_mark("editor-edit-bucket", "");
+                        set_input(&this.edit_a, "", window, cx);
+                        set_input(&this.edit_b, "", window, cx);
+                        set_input(&this.edit_c, "", window, cx);
+                        cx.notify();
+                    })),
+            );
         } else if merge {
             let (prepend, append) = match kind {
                 "nodes" => (
-                    self.say("添加前置代理节点", "Prepend Proxy"),
-                    self.say("添加后置代理节点", "Append Proxy"),
+                    self.say("添加前置节点", "Prepend Proxy"),
+                    self.say("添加后置节点", "Append Proxy"),
                 ),
                 "groups" => (
                     self.say("添加前置代理组", "Prepend Group"),
@@ -401,54 +489,69 @@ impl VergeApp {
                     self.say("添加后置规则", "Append Rule"),
                 ),
             };
-            row = row
+            left = left
                 .child(self.add_button("editor-prepend", prepend, "primary", kind_owned.clone(), cx))
                 .child(self.add_button("editor-append", append, "append", kind_owned.clone(), cx))
-                .child(self.add_button("editor-delete", self.say("删除", "Delete"), "delete", kind_owned, cx));
+                .child(self.add_button("editor-delete", self.say("添加到删除", "Add Delete"), "delete", kind_owned, cx));
         } else {
             let label = match kind {
-                "nodes" => self.say("添加前置代理节点", "Prepend Proxy"),
-                "groups" => self.say("添加前置代理组", "Prepend Group"),
-                _ => self.say("添加前置规则", "Prepend Rule"),
+                "nodes" => self.say("添加代理节点", "Add Proxy"),
+                "groups" => self.say("添加代理组", "Add Group"),
+                _ => self.say("添加规则", "Add Rule"),
             };
-            row = row.child(self.add_button("editor-add", label, "primary", kind_owned, cx));
+            left = left.child(self.add_button("editor-add", label, "primary", kind_owned, cx));
         }
-        row.child(
-            Button::new("editor-save")
-                .small()
-                .primary()
-                .loading(self.busy_prefix("profile:") || self.busy("reload"))
-                .label(self.say("保存", "Save"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.save_editor();
-                    cx.notify();
-                })),
-        )
-        .child(
-            Button::new("editor-cancel")
-                .small()
-                .ghost()
-                .label(self.say("取消", "Cancel"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.close_viewer();
-                    cx.notify();
-                })),
-        )
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .flex_wrap()
+            .child(left)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("editor-cancel")
+                            .small()
+                            .ghost()
+                            .label(self.say("取消", "Cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_viewer();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-save")
+                            .small()
+                            .primary()
+                            .icon(IconName::Check)
+                            .loading(self.busy_prefix("profile:") || self.busy("reload"))
+                            .label(self.say("保存", "Save"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_editor();
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     fn add_button(
-        &mut self,
+        &self,
         id: &str,
         label: &str,
         bucket: &str,
         kind: String,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let bucket = bucket.to_string();
         let id = SharedString::from(id.to_string());
         Button::new(id)
             .small()
             .ghost()
+            .icon(IconName::Plus)
             .label(label.to_string())
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.add_editor_rows(&kind, &bucket, window, cx) {
@@ -460,11 +563,29 @@ impl VergeApp {
             }))
     }
 
-    fn editor_list(&mut self, rows: Vec<EditorRow>, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn editor_list(
+        &self,
+        rows: Vec<EditorRow>,
+        kind: &str,
+        bucket: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         if rows.is_empty() {
-            return div().into_any_element();
+            return div()
+                .w_full()
+                .py(px(18.))
+                .rounded(px(10.))
+                .bg(well_bg(cx).opacity(0.45))
+                .border_1()
+                .border_color(line(cx))
+                .text_center()
+                .text_xs()
+                .text_color(muted(cx))
+                .child(self.say("当前列表为空，请在上方添加条目", "No entries yet. Add one above."))
+                .into_any_element();
         }
         let query = self.editor_query.trim().to_string();
+        let has_query = !query.is_empty();
         let search = crate::widgets::TextSearch::new(&query, false, false, false);
         let total = rows.len();
         let matched = rows
@@ -473,80 +594,275 @@ impl VergeApp {
             .filter(|(_, row)| query.is_empty() || editor_hit(&search, row))
             .collect::<Vec<_>>();
         let hidden = matched.len().saturating_sub(500);
-        let mut column = v_flex().gap_1().child(Input::new(&self.edit_find).small());
-        if !query.is_empty() {
-            let note = if matched.is_empty() {
-                self.say("未找到", "No matches").to_string()
-            } else if self.en() {
-                format!("{} / {}", matched.len(), total)
-            } else {
-                format!("匹配 {} / {}", matched.len(), total)
-            };
-            column = column.child(div().text_xs().text_color(muted(cx)).child(note));
+
+        let search_bar = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(
+                div().flex_1().child(
+                    Input::new(&self.edit_find)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).xsmall().text_color(subtle(cx)))
+                        .when(has_query, |input| {
+                            input.suffix(
+                                Button::new("editor-find-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::X)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        set_input(&this.edit_find, "", window, cx);
+                                        this.editor_query.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                ),
+            )
+            .child(proto_badge(
+                if has_query {
+                    format!("{} / {}", matched.len(), total)
+                } else {
+                    format!("{total}")
+                },
+                cx,
+            ));
+
+        let mut column = v_flex().w_full().gap_2().child(search_bar);
+        if has_query && matched.is_empty() {
+            column = column.child(
+                div()
+                    .py(px(12.))
+                    .text_center()
+                    .text_xs()
+                    .text_color(muted(cx))
+                    .child(self.say("未找到匹配项", "No matches found")),
+            );
         }
         if hidden > 0 {
-            column = column.child(div().text_xs().text_color(muted(cx)).child(self.say(
-                "仅显示前 500 条，请用搜索缩小范围",
-                "Showing the first 500. Search to narrow them.",
-            )));
+            column = column.child(
+                div()
+                    .text_xs()
+                    .text_color(muted(cx))
+                    .child(self.say(
+                        "仅显示前 500 条，请用搜索缩小范围",
+                        "Showing the first 500 items. Search to narrow them.",
+                    )),
+            );
         }
         if matched.is_empty() {
             column.into_any_element()
         } else {
-            column.child(self.editor_rows(matched, cx)).into_any_element()
+            column
+                .child(self.editor_rows(matched, kind, bucket, cx))
+                .into_any_element()
         }
     }
 
-    fn editor_rows(&mut self, rows: Vec<(usize, EditorRow)>, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn editor_rows(
+        &self,
+        rows: Vec<(usize, EditorRow)>,
+        kind: &str,
+        bucket: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let shown = rows.len().min(500);
+        let is_delete = bucket == "delete";
+        let kind_owned = kind.to_string();
         v_flex()
-            .gap_1()
+            .w_full()
+            .gap(px(4.))
             .children(rows.into_iter().take(shown).map(|(index, row)| {
-                let label = row_label(&row);
+                let content: AnyElement = if is_delete {
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .items_center()
+                        .gap_2()
+                        .child(proto_badge(self.say("删除", "DEL"), cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .text_color(ink(cx))
+                                .text_ellipsis()
+                                .child(row.title.clone()),
+                        )
+                        .into_any_element()
+                } else if kind_owned == "nodes" {
+                    let endpoint = if row.extra.is_empty() {
+                        row.detail.clone()
+                    } else {
+                        format!("{}:{}", row.detail, row.extra)
+                    };
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .items_center()
+                        .gap_2()
+                        .when(!row.kind.is_empty(), |r| {
+                            r.child(proto_badge(row.kind.to_uppercase(), cx))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(ink(cx))
+                                .text_ellipsis()
+                                .child(row.title.clone()),
+                        )
+                        .when(!endpoint.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_xs()
+                                    .text_color(muted(cx))
+                                    .text_ellipsis()
+                                    .child(endpoint),
+                            )
+                        })
+                        .into_any_element()
+                } else if kind_owned == "groups" {
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .items_center()
+                        .gap_2()
+                        .when(!row.kind.is_empty(), |r| r.child(proto_badge(row.kind.clone(), cx)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(ink(cx))
+                                .text_ellipsis()
+                                .child(row.title.clone()),
+                        )
+                        .when(!row.detail.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_xs()
+                                    .text_color(muted(cx))
+                                    .text_ellipsis()
+                                    .child(row.detail.clone()),
+                            )
+                        })
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .items_center()
+                        .gap_2()
+                        .when(!row.title.is_empty(), |r| {
+                            r.child(proto_badge(row.title.clone(), cx))
+                        })
+                        .when(!row.detail.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_xs()
+                                    .text_color(ink(cx))
+                                    .text_ellipsis()
+                                    .child(row.detail.clone()),
+                            )
+                        })
+                        .when(!row.kind.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(accent(cx).opacity(0.12))
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(accent(cx))
+                                    .child(row.kind.clone()),
+                            )
+                        })
+                        .when(!row.extra.is_empty(), |r| {
+                            r.child(proto_badge(row.extra.clone(), cx))
+                        })
+                        .into_any_element()
+                };
+
                 h_flex()
+                    .w_full()
                     .justify_between()
                     .items_center()
                     .gap_2()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .rounded(px(6.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
                     .bg(card_bg(cx))
                     .border_1()
                     .border_color(line(cx))
-                    .child(div().flex_1().text_xs().text_ellipsis().child(label))
-                    .child(self.row_button(index, true, "↑", cx))
-                    .child(self.row_button(index, false, "↓", cx))
-                    .when(self.mark_text("editor-bucket") != "delete", |row| {
-                        row.child(
-                            Button::new(SharedString::from(format!("erow-edit-{index}")))
-                                .xsmall()
-                                .ghost()
-                                .label(self.say("编辑", "Edit"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    match this.mark_text("profile-editor").as_str() {
-                                        "groups" => this.load_group_row(index, window, cx),
-                                        "nodes" => this.load_node_row(index, window, cx),
-                                        _ => this.load_rule_row(index, window, cx),
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child({
-                        Button::new(SharedString::from(format!("erow-del-{index}")))
-                            .xsmall()
-                            .danger()
-                            .label(self.say("删除", "Delete"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_editor_row(index);
-                                cx.notify();
-                            }))
-                    })
+                    .hover(|s| s.bg(hover_bg(cx)))
+                    .child(content)
+                    .child(
+                        h_flex()
+                            .gap(px(2.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(self.row_button(
+                                index,
+                                true,
+                                IconName::ChevronUp,
+                                self.say("上移", "Move Up"),
+                                cx,
+                            ))
+                            .child(self.row_button(
+                                index,
+                                false,
+                                IconName::ChevronDown,
+                                self.say("下移", "Move Down"),
+                                cx,
+                            ))
+                            .when(!is_delete, |row_el| {
+                                row_el.child(
+                                    Button::new(SharedString::from(format!("erow-edit-{index}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Pencil)
+                                        .tooltip(self.say("编辑", "Edit"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            match this.mark_text("profile-editor").as_str() {
+                                                "groups" => this.load_group_row(index, window, cx),
+                                                "nodes" => this.load_node_row(index, window, cx),
+                                                _ => this.load_rule_row(index, window, cx),
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("erow-del-{index}")))
+                                    .xsmall()
+                                    .danger()
+                                    .icon(IconName::Trash)
+                                    .tooltip(self.say("删除", "Delete"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_editor_row(index);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
             }))
             .into_any_element()
     }
 
-    fn row_button(&mut self, index: usize, up: bool, label: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn row_button(
+        &self,
+        index: usize,
+        up: bool,
+        icon: IconName,
+        tip: &str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let id = if up {
             format!("erow-up-{index}")
         } else {
@@ -555,7 +871,8 @@ impl VergeApp {
         Button::new(SharedString::from(id))
             .xsmall()
             .ghost()
-            .label(label.to_string())
+            .icon(icon)
+            .tooltip(tip.to_string())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.move_editor_row(index, up);
                 cx.notify();

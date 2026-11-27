@@ -75,19 +75,6 @@ impl Page {
             (true, Page::Settings) => "Settings",
         }
     }
-
-    pub fn mark(self) -> &'static str {
-        match self {
-            Page::Home => "H",
-            Page::Proxies => "P",
-            Page::Profiles => "S",
-            Page::Connections => "C",
-            Page::Rules => "R",
-            Page::Logs => "L",
-            Page::Unlock => "T",
-            Page::Settings => "G",
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -441,6 +428,10 @@ pub struct ProxyNode {
     pub name: String,
     pub kind: String,
     pub udp: bool,
+    pub tfo: bool,
+    pub xudp: bool,
+    pub mptcp: bool,
+    pub smux: bool,
     pub delay: Option<i64>,
 }
 
@@ -511,17 +502,25 @@ pub struct RuleRow {
 pub struct ConnectionRow {
     pub id: String,
     pub host: String,
+    pub raw_host: String,
     pub process: String,
+    pub process_path: String,
     pub network: String,
     pub kind: String,
     pub rule: String,
+    pub rule_payload: String,
     pub chains: String,
     pub upload: u64,
     pub download: u64,
     pub upload_speed: u64,
     pub download_speed: u64,
     pub source: String,
+    pub source_ip: String,
+    pub source_port: String,
     pub destination: String,
+    pub destination_ip: String,
+    pub destination_port: String,
+    pub remote_destination: String,
     pub start: String,
 }
 
@@ -547,31 +546,35 @@ pub struct Snapshot {
     pub os_proxy_server: String,
     pub os_proxy_pac: String,
     pub last_check: String,
-    pub prefer_sidecar: bool,
-    pub update_asset: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct IpInfo {
     pub ip: String,
     pub country: String,
+    pub country_code: String,
+    pub region: String,
     pub city: String,
     pub isp: String,
     pub org: String,
     pub asn: String,
     pub timezone: String,
+    pub longitude: Option<f64>,
+    pub latitude: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToastItem {
+    pub id: u64,
+    pub ok: bool,
+    pub text: String,
+    pub created: std::time::Instant,
 }
 
 #[derive(Clone, Debug)]
 pub struct LogLine {
     pub level: String,
     pub payload: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct Viewer {
-    pub title: String,
-    pub profile_uid: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -626,8 +629,6 @@ pub enum Cmd {
     PatchVergeText { key: String, value: String },
     PatchVergeNumber { key: String, value: i64 },
     PatchClashBool { key: String, on: bool },
-    PatchClashText { key: String, value: String },
-    RenameProfile { uid: String, name: String },
     CreateProfile { kind: String, name: String },
     SetSocks { port: u16, enabled: bool },
     SetHttp { port: u16, enabled: bool },
@@ -666,6 +667,7 @@ pub enum Cmd {
     ReinstallService,
     RepairService,
     ContinueSidecar,
+    SaveConnectionRule { rule_type: String, rule_value: String, policy: String },
     Quit,
     RestartApp,
 }
@@ -687,12 +689,10 @@ pub enum DirKind {
 pub enum Event {
     Snapshot(Snapshot),
     Notice { ok: bool, text: String },
-    Delay { name: String, ms: i64 },
     Delays(HashMap<String, i64>),
     Traffic { up: u64, down: u64 },
     Memory(u64),
     Log(LogLine),
-    ClearLogs,
     Ip(IpInfo),
     Site { name: String, text: String },
     Unlocks(Vec<UnlockRow>),
@@ -742,6 +742,7 @@ pub struct TunView {
     pub auto_detect: bool,
     pub strict_route: bool,
     pub dns_hijack: String,
+    pub dns_mode: String,
     pub route_exclude: String,
     pub mtu: u64,
 }
@@ -756,6 +757,7 @@ impl Default for TunView {
             auto_detect: true,
             strict_route: false,
             dns_hijack: "any:53".into(),
+            dns_mode: String::new(),
             route_exclude: String::new(),
             mtu: 1500,
         }
@@ -770,7 +772,7 @@ pub struct TunnelRow {
     pub proxy: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct UnlockRow {
     pub name: String,
     pub status: String,
@@ -780,7 +782,6 @@ pub struct UnlockRow {
 
 #[derive(Clone, Debug, Default)]
 pub struct Seed {
-    pub import_url: String,
     pub port: String,
     pub latency_url: String,
     pub bypass: String,

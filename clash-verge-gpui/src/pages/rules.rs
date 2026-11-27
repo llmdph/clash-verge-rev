@@ -1,122 +1,84 @@
+use crate::app::VergeApp;
+use crate::model::{Cmd, Page, ProviderInfo, RuleRow};
 use crate::style::*;
+use crate::widgets::{
+    self, accent, card_bg, danger_color, dark, hover_bg, info_color, ink, line, line_strong, muted,
+    page_frame_fixed, proto_badge, status_pill, subtle, success_color, well_bg,
+};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{h_flex, v_flex, Sizable as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{div, px, rgb, Context, Hsla, IntoElement, ParentElement, SharedString, Window};
-
-use crate::app::VergeApp;
-use crate::model::{Cmd, Page, ProviderInfo};
-use crate::widgets::{card_bg, ink, line, muted, page_frame};
+use gpui_kit::{
+    AnyElement, ClipboardItem, Context, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement, SharedString, Window, div, px, rgb,
+};
 
 impl VergeApp {
-    pub(crate) fn rules_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn rules_page(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let search = self.text_search("rule", &self.rule_query);
-        let matched = self
+        let policy_filter = self.mark_text("rule-policy-filter");
+
+        let mut total_direct = 0usize;
+        let mut total_reject = 0usize;
+        let mut total_proxy = 0usize;
+        for row in &self.snap.rules {
+            match rule_policy_bucket(&row.proxy) {
+                RuleBucket::Direct => total_direct += 1,
+                RuleBucket::Reject => total_reject += 1,
+                RuleBucket::Proxy => total_proxy += 1,
+            }
+        }
+
+        let matched: Vec<(usize, RuleRow)> = self
             .snap
             .rules
             .iter()
             .enumerate()
-            .filter(|(_, row)| search.hit(&row.payload) || search.hit(&row.kind) || search.hit(&row.proxy))
+            .filter(|(_, row)| {
+                let text_ok = search.hit(&row.payload)
+                    || search.hit(&row.kind)
+                    || search.hit(&row.proxy);
+                text_ok && policy_filter_matches(&row.proxy, &policy_filter)
+            })
             .map(|(index, row)| (index + 1, row.clone()))
-            .collect::<Vec<_>>();
-        let hidden = matched.len().saturating_sub(300);
-        let rows = matched.into_iter().take(300).collect::<Vec<_>>();
-        let count = self.snap.rules.len();
-        let core_ok = self.snap.core_ok;
-        let has_providers = !self.snap.rule_providers.is_empty();
+            .collect();
 
-        let list = if !core_ok {
-            v_flex()
-                .w_full()
-                .items_center()
-                .gap_3()
-                .py(px(36.))
-                .child(div().text_base().font_semibold().text_color(ink(cx)).child(self.say("代理服务未运行", "Service stopped")))
-                .child(
-                    Button::new("rules-open-logs")
-                        .primary()
-                        .small()
-                        .label(self.say("打开日志", "Open logs"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = Page::Logs;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element()
-        } else if rows.is_empty() {
-            div()
-                .w_full()
-                .py(px(36.))
-                .text_center()
-                .text_sm()
-                .text_color(muted(cx))
-                .child(self.say("暂无规则", "No rules"))
-                .into_any_element()
+        let total_rules = self.snap.rules.len();
+        let matched_count = matched.len();
+        let hidden = matched_count.saturating_sub(300);
+        let rows: Vec<_> = matched.into_iter().take(300).collect();
+        let core_ok = self.snap.core_ok;
+        let provider_count = self.snap.rule_providers.len();
+        let has_providers = provider_count > 0;
+        let filtered = !search.idle() || !policy_filter.is_empty();
+
+        let count_label = if filtered {
+            format!("{matched_count} / {total_rules} {}", self.say("条规则", "rules"))
         } else {
-            v_flex()
-                .w_full()
-                .rounded(px(8.))
-                .bg(card_bg(cx))
-                .border_1()
-                .border_color(line(cx))
-                .overflow_hidden()
-                .children(rows.into_iter().map(|(index, row)| {
-                    let payload = if row.payload.is_empty() { "—".to_string() } else { row.payload.clone() };
-                    let kind = if row.kind.is_empty() { "—".to_string() } else { row.kind.clone() };
-                    let proxy = if row.proxy.is_empty() { "—".to_string() } else { row.proxy.clone() };
-                    let proxy_color = rule_proxy_color(&row.proxy, cx);
-                    h_flex()
-                        .w_full()
-                        .px(px(16.))
-                        .py(px(4.))
-                        .gap_4()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(line(cx))
-                        .child(div().w(px(30.)).flex_none().text_sm().text_center().text_color(muted(cx)).child(index.to_string()))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap_1()
-                                .child(div().text_sm().font_medium().text_color(ink(cx)).whitespace_normal().child(payload))
-                                .child(
-                                    h_flex()
-                                        .gap_6()
-                                        .items_center()
-                                        .child(div().min_w(px(120.)).text_sm().text_color(muted(cx)).whitespace_normal().child(kind))
-                                        .child(div().text_sm().text_color(proxy_color).whitespace_normal().child(proxy)),
-                                ),
-                        )
-                }))
-                .into_any_element()
+            format!("{total_rules} {}", self.say("条规则", "rules"))
         };
 
-        let body = v_flex()
-            .w_full()
-            .gap_2()
-            .child(h_flex().w_full().gap_2().items_center().child(div().flex_1().child(Input::new(&self.rule_input).small())).child(self.search_tools("rule", cx)))
-            .child(list)
-            .when(core_ok && hidden > 0, |this| {
-                this.child(div().text_xs().text_color(muted(cx)).child(self.say(
-                    "仅显示前 300 条，请用搜索缩小范围",
-                    "Showing the first 300. Search to narrow them.",
-                )))
-            });
-
-        let count_label = format!("{} {}", count, self.say("条规则", "rules"));
         let actions = h_flex()
             .gap_2()
             .items_center()
-            .child(div().text_sm().text_color(muted(cx)).child(count_label))
+            .child(status_pill(count_label, accent(cx)))
             .when(has_providers, |this| {
                 this.child(
                     Button::new("open-rule-providers")
                         .small()
                         .ghost()
-                        .label(self.say("规则集合", "Rule Provider"))
+                        .icon(IconName::Layers)
+                        .label(format!(
+                            "{} ({provider_count})",
+                            self.say("规则集合", "Rule Providers")
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_mark("rule-providers", "1");
                             cx.notify();
@@ -124,96 +86,498 @@ impl VergeApp {
                 )
             });
 
-        div()
-            .relative()
-            .size_full()
-            .child(page_frame(cx, self.say("规则", "Rules"), actions, body))
-            .when(self.marked("rule-providers"), |this| this.child(self.rule_provider_dialog(cx)))
-    }
+        let filter_pills = h_flex()
+            .gap(px(6.))
+            .items_center()
+            .flex_wrap()
+            .child(self.rule_filter_pill(
+                "all",
+                "",
+                self.say("全部", "All"),
+                total_rules,
+                accent(cx),
+                cx,
+            ))
+            .child(self.rule_filter_pill(
+                "direct",
+                "direct",
+                "DIRECT",
+                total_direct,
+                success_color(),
+                cx,
+            ))
+            .child(self.rule_filter_pill(
+                "reject",
+                "reject",
+                "REJECT",
+                total_reject,
+                danger_color(),
+                cx,
+            ))
+            .child(self.rule_filter_pill(
+                "proxy",
+                "proxy",
+                self.say("代理", "Proxy"),
+                total_proxy,
+                info_color(),
+                cx,
+            ));
 
-    fn rule_provider_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let providers = self.snap.rule_providers.clone();
-        let english = self.en();
-        let mut rows = Vec::new();
-        for provider in providers {
-            rows.push(self.rule_provider_row(provider, english, cx).into_any_element());
-        }
-        div().absolute().inset_0().bg(rgb(0x000000).opacity(0.45)).items_center().justify_center().child(
-            v_flex()
-                .w(px(560.))
-                .max_h(px(640.))
-                .bg(card_bg(cx))
+        let toolbar = v_flex()
+            .w_full()
+            .flex_none()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.rule_input).small()))
+                    .child(self.search_tools("rule", cx)),
+            )
+            .child(filter_pills);
+
+        let list: AnyElement = if !core_ok {
+            let open_logs = Button::new("rules-open-logs")
+                .primary()
+                .small()
+                .label(self.say("打开日志", "Open Logs"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.switch_page(Page::Logs);
+                    cx.notify();
+                }))
+                .into_any_element();
+            div()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.))
                 .rounded(px(12.))
-                .p(px(14.))
-                .gap_2()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(div().font_semibold().text_color(ink(cx)).child(self.say("规则集合", "Rule Providers")))
-                        .child(
-                            Button::new("update-all-rule-providers")
-                                .primary()
-                                .small()
-                                .loading(self.busy_prefix("provider:true:"))
-                                .label(self.say("更新全部", "Update All"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let names = this.snap.rule_providers.iter().map(|item| item.name.clone()).collect::<Vec<_>>();
-                                    if names.is_empty() {
-                                        this.toast(false, this.say("没有可更新的规则集合", "No providers available to update"));
-                                    } else {
-                                        for name in names {
-                                            this.request(format!("provider:true:{name}"), Cmd::UpdateProvider { rules: true, name });
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
+                .bg(card_bg(cx))
+                .border_1()
+                .border_color(line(cx))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(widgets::empty_state(
+                    cx,
+                    IconName::CircleAlert,
+                    self.say("代理服务未运行", "Service Stopped"),
+                    self.say(
+                        "启动代理核心后将在此显示所有路由规则",
+                        "Start the proxy core to inspect active routing rules.",
+                    ),
+                    Some(open_logs),
+                ))
+                .into_any_element()
+        } else if rows.is_empty() {
+            let reset_btn = if !policy_filter.is_empty() {
+                Some(
+                    Button::new("rules-clear-filter")
+                        .small()
+                        .ghost()
+                        .label(self.say("重置筛选", "Clear Filter"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_mark("rule-policy-filter", "");
+                            cx.notify();
+                        }))
+                        .into_any_element(),
                 )
+            } else {
+                None
+            };
+            div()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.))
+                .rounded(px(12.))
+                .bg(card_bg(cx))
+                .border_1()
+                .border_color(line(cx))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(widgets::empty_state(
+                    cx,
+                    IconName::GitFork,
+                    if filtered {
+                        self.say("没有匹配的规则", "No Matching Rules")
+                    } else {
+                        self.say("暂无规则", "No Rules")
+                    },
+                    if filtered {
+                        self.say(
+                            "请尝试调整搜索条件或切换策略筛选",
+                            "Try another search query or policy filter.",
+                        )
+                    } else {
+                        self.say(
+                            "当前配置未包含任何路由规则",
+                            "The active profile does not define any routing rules.",
+                        )
+                    },
+                    reset_btn,
+                ))
+                .into_any_element()
+        } else {
+            let row_items: Vec<AnyElement> = rows
+                .into_iter()
+                .map(|(index, row)| {
+                    let payload = if row.payload.is_empty() {
+                        "—".to_string()
+                    } else {
+                        row.payload.clone()
+                    };
+                    let kind = if row.kind.is_empty() {
+                        "—".to_string()
+                    } else {
+                        row.kind.clone()
+                    };
+                    let proxy = if row.proxy.is_empty() {
+                        "—".to_string()
+                    } else {
+                        row.proxy.clone()
+                    };
+                    let proxy_color = rule_proxy_color(&row.proxy, cx);
+                    let copy_line = if row.payload.is_empty() {
+                        format!("{},{}", row.kind, row.proxy)
+                    } else {
+                        format!("{},{},{}", row.kind, row.payload, row.proxy)
+                    };
+                    h_flex()
+                        .w_full()
+                        .px(px(14.))
+                        .py(px(9.))
+                        .gap_3()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(line(cx).opacity(0.65))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hover_bg(cx)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_line.clone(),
+                                ));
+                                let msg = if this.en() {
+                                    format!("Copied: {copy_line}")
+                                } else {
+                                    format!("已复制：{copy_line}")
+                                };
+                                this.toast(true, msg);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(38.))
+                                .flex_none()
+                                .text_xs()
+                                .text_right()
+                                .text_color(subtle(cx))
+                                .child(index.to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(138.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .child(proto_badge(kind, cx)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_sm()
+                                .font_medium()
+                                .text_color(ink(cx))
+                                .text_ellipsis()
+                                .child(payload),
+                        )
+                        .child(div().flex_shrink_0().child(status_pill(proxy, proxy_color)))
+                        .into_any_element()
+                })
+                .collect();
+
+            v_flex()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .rounded(px(12.))
+                .bg(card_bg(cx))
+                .border_1()
+                .border_color(line(cx))
+                .when(!dark(cx), |s| s.shadow_xs())
+                .overflow_hidden()
                 .child(
                     div()
                         .flex_1()
-                        .min_h(px(180.))
+                        .w_full()
+                        .min_h(px(0.))
                         .overflow_y_scrollbar()
-                        .child(v_flex().w_full().gap_2().children(rows)),
+                        .id("rules-list-scroll")
+                        .child(v_flex().w_full().children(row_items)),
+                )
+                .when(hidden > 0, |this| {
+                    let note = if self.en() {
+                        format!(
+                            "Showing first 300 of {matched_count} matching rules. Use search to narrow them down."
+                        )
+                    } else {
+                        format!("仅显示前 300 / 共 {matched_count} 条规则，请用搜索缩小范围")
+                    };
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .flex_none()
+                            .px(px(14.))
+                            .py(px(7.))
+                            .items_center()
+                            .justify_between()
+                            .border_t_1()
+                            .border_color(line(cx))
+                            .bg(well_bg(cx).opacity(0.55))
+                            .child(div().text_xs().text_color(muted(cx)).child(note))
+                            .child(status_pill(format!("300 / {matched_count}"), accent(cx))),
+                    )
+                })
+                .into_any_element()
+        };
+
+        let body = v_flex()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .gap_2()
+            .overflow_hidden()
+            .child(toolbar)
+            .child(list);
+
+        let providers_modal = if self.marked("rule-providers") {
+            Some(self.rule_provider_dialog(cx))
+        } else {
+            None
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(page_frame_fixed(
+                cx,
+                self.say("规则", "Rules"),
+                actions,
+                body,
+            ))
+            .children(providers_modal)
+    }
+
+    fn rule_filter_pill(
+        &mut self,
+        id: &'static str,
+        value: &'static str,
+        label: &str,
+        count: usize,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.mark_text("rule-policy-filter") == value;
+        let next_value = value.to_string();
+        let is_dark = dark(cx);
+        let pill_bg = if selected {
+            color.opacity(if is_dark { 0.22 } else { 0.14 })
+        } else {
+            card_bg(cx)
+        };
+        let pill_border = if selected {
+            color.opacity(0.6)
+        } else {
+            line(cx)
+        };
+        let pill_hover_bg = if selected {
+            color.opacity(if is_dark { 0.28 } else { 0.18 })
+        } else {
+            hover_bg(cx)
+        };
+        let pill_hover_border = if selected {
+            color.opacity(0.75)
+        } else {
+            line_strong(cx)
+        };
+        h_flex()
+            .id(SharedString::from(format!("rule-pill-{id}")))
+            .px(px(10.))
+            .py(px(4.))
+            .gap(px(6.))
+            .items_center()
+            .rounded(px(999.))
+            .cursor_pointer()
+            .border_1()
+            .bg(pill_bg)
+            .border_color(pill_border)
+            .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+            .child(
+                div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .rounded(px(999.))
+                    .bg(color),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(if selected { color } else { ink(cx) })
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(if selected { color } else { subtle(cx) })
+                    .child(count.to_string()),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_mark("rule-policy-filter", next_value.clone());
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn rule_provider_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let providers = self.snap.rule_providers.clone();
+        let english = self.en();
+        let rows: Vec<AnyElement> = providers
+            .into_iter()
+            .map(|provider| self.rule_provider_row(provider, english, cx))
+            .collect();
+
+        let body: AnyElement = if rows.is_empty() {
+            widgets::empty_state(
+                cx,
+                IconName::Layers,
+                self.say("暂无规则集合", "No Rule Providers"),
+                self.say(
+                    "当前订阅未配置外部规则集合",
+                    "No external rule providers configured in this profile.",
+                ),
+                None,
+            )
+        } else {
+            v_flex().w_full().gap_2().children(rows).into_any_element()
+        };
+
+        let footer = Some(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("update-all-rule-providers")
+                        .primary()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .loading(self.busy_prefix("provider:true:"))
+                        .label(self.say("更新全部", "Update All"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let names: Vec<String> = this
+                                .snap
+                                .rule_providers
+                                .iter()
+                                .map(|item| item.name.clone())
+                                .collect();
+                            if names.is_empty() {
+                                this.toast(
+                                    false,
+                                    this.say(
+                                        "没有可更新的规则集合",
+                                        "No providers available to update",
+                                    ),
+                                );
+                            } else {
+                                for name in names {
+                                    this.request(
+                                        format!("provider:true:{name}"),
+                                        Cmd::UpdateProvider { rules: true, name },
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        })),
                 )
                 .child(
-                    h_flex().justify_end().child(
-                        Button::new("close-rule-providers")
-                            .small()
-                            .ghost()
-                            .label(self.say("关闭", "Close"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_mark("rule-providers", "0");
-                                cx.notify();
-                            })),
-                    ),
-                ),
+                    Button::new("close-rule-providers")
+                        .small()
+                        .ghost()
+                        .label(self.say("关闭", "Close"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_mark("rule-providers", "0");
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        );
+
+        let on_close = cx.listener(|this, _: &(), _, cx| {
+            this.set_mark("rule-providers", "0");
+            cx.notify();
+        });
+
+        widgets::modal_shell(
+            "rule-providers",
+            580.0,
+            460.0,
+            self.say("规则集合", "Rule Providers"),
+            Some((IconName::Layers, accent(cx))),
+            move |window, cx| on_close(&(), window, cx),
+            body,
+            footer,
+            cx,
         )
     }
 
-    fn rule_provider_row(&mut self, provider: ProviderInfo, english: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rule_provider_row(
+        &mut self,
+        provider: ProviderInfo,
+        english: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let name = provider.name.clone();
         let busy = self.busy(&format!("provider:true:{name}"));
         let when = relative_time(&provider.updated, english);
-        let count = provider.count.to_string();
-        let vehicle = if provider.vehicle.is_empty() { "—".to_string() } else { provider.vehicle.clone() };
-        let behavior = if provider.behavior.is_empty() { "—".to_string() } else { provider.behavior.clone() };
+        let count_text = format!("{} {}", provider.count, self.say("条", "rules"));
+        let vehicle = if provider.vehicle.is_empty() {
+            "—".to_string()
+        } else {
+            provider.vehicle.clone()
+        };
+        let behavior = if provider.behavior.is_empty() {
+            "—".to_string()
+        } else {
+            provider.behavior.clone()
+        };
+
         h_flex()
             .w_full()
             .px(px(12.))
-            .py(px(8.))
+            .py(px(10.))
             .gap_3()
             .items_center()
-            .rounded(px(8.))
-            .bg(card_bg(cx))
+            .rounded(px(10.))
+            .bg(well_bg(cx).opacity(0.6))
             .border_1()
             .border_color(line(cx))
+            .hover(|s| s.bg(hover_bg(cx)))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w(px(0.))
-                    .gap_1()
+                    .gap(px(5.))
                     .child(
                         h_flex()
                             .justify_between()
@@ -221,78 +585,141 @@ impl VergeApp {
                             .gap_2()
                             .child(
                                 h_flex()
+                                    .flex_1()
                                     .gap_2()
                                     .items_center()
                                     .min_w(px(0.))
-                                    .child(div().text_sm().font_semibold().text_ellipsis().text_color(ink(cx)).child(name.clone()))
-                                    .child(chip(count, cx)),
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_ellipsis()
+                                            .text_color(ink(cx))
+                                            .child(name.clone()),
+                                    )
+                                    .child(status_pill(count_text, accent(cx))),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(muted(cx))
+                                    .text_color(subtle(cx))
                                     .text_ellipsis()
-                                    .child(format!("{}: {}", self.say("更新于", "Updated"), when)),
+                                    .child(format!("{}: {when}", self.say("更新于", "Updated"))),
                             ),
                     )
-                    .child(h_flex().gap_1().child(chip(vehicle, cx)).child(chip(behavior, cx))),
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(proto_badge(vehicle, cx))
+                            .child(proto_badge(behavior, cx)),
+                    ),
             )
             .child(
                 Button::new(SharedString::from(format!("update-rule-{name}")))
                     .xsmall()
                     .ghost()
+                    .icon(IconName::RefreshCw)
                     .loading(busy)
-                    .label(if busy { self.say("更新中", "Updating") } else { self.say("更新", "Update") })
+                    .label(if busy {
+                        self.say("更新中", "Updating")
+                    } else {
+                        self.say("更新", "Update")
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.request(format!("provider:true:{name}"), Cmd::UpdateProvider { rules: true, name: name.clone() });
+                        this.request(
+                            format!("provider:true:{name}"),
+                            Cmd::UpdateProvider {
+                                rules: true,
+                                name: name.clone(),
+                            },
+                        );
                         cx.notify();
                     })),
             )
+            .into_any_element()
     }
-
 }
 
-fn chip(text: String, cx: &mut Context<VergeApp>) -> impl IntoElement {
-    div()
-        .px(px(4.))
-        .py(px(1.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(line(cx))
-        .text_xs()
-        .text_color(muted(cx))
-        .child(text)
+enum RuleBucket {
+    Direct,
+    Reject,
+    Proxy,
 }
 
-fn rule_proxy_color(proxy: &str, cx: &mut Context<VergeApp>) -> Hsla {
-    if proxy == "REJECT" || proxy == "REJECT-DROP" {
-        return rgb(0xFF453A).into();
+fn rule_policy_bucket(proxy: &str) -> RuleBucket {
+    if proxy.eq_ignore_ascii_case("DIRECT") {
+        RuleBucket::Direct
+    } else if proxy.eq_ignore_ascii_case("REJECT") || proxy.eq_ignore_ascii_case("REJECT-DROP") {
+        RuleBucket::Reject
+    } else {
+        RuleBucket::Proxy
     }
-    if proxy == "DIRECT" || proxy.is_empty() {
-        return ink(cx);
+}
+
+fn policy_filter_matches(proxy: &str, filter: &str) -> bool {
+    match filter {
+        "direct" => matches!(rule_policy_bucket(proxy), RuleBucket::Direct),
+        "reject" => matches!(rule_policy_bucket(proxy), RuleBucket::Reject),
+        "proxy" => matches!(rule_policy_bucket(proxy), RuleBucket::Proxy),
+        _ => true,
     }
-    const COLORS: [u32; 5] = [0x0A84FF, 0xBF5AF2, 0x64D2FF, 0xFF9F0A, 0x30D158];
-    let sum = proxy.chars().fold(0u32, |acc, ch| acc.wrapping_add(ch as u32));
+}
+
+fn rule_proxy_color(proxy: &str, cx: &Context<VergeApp>) -> Hsla {
+    if proxy.eq_ignore_ascii_case("REJECT") || proxy.eq_ignore_ascii_case("REJECT-DROP") {
+        return danger_color();
+    }
+    if proxy.eq_ignore_ascii_case("DIRECT") {
+        return success_color();
+    }
+    if proxy.is_empty() {
+        return muted(cx);
+    }
+    const COLORS: [u32; 6] = [0x3B82F6, 0x8B5CF6, 0x06B6D4, 0xF59E0B, 0xEC4899, 0x6366F1];
+    let sum = proxy
+        .chars()
+        .fold(0u32, |acc, ch| acc.wrapping_add(ch as u32));
     rgb(COLORS[(sum as usize) % COLORS.len()]).into()
 }
 
 fn relative_time(raw: &str, english: bool) -> String {
     let Ok(time) = chrono::DateTime::parse_from_rfc3339(raw) else {
-        return if raw.is_empty() { "—".into() } else { raw.to_string() };
+        return if raw.is_empty() {
+            "—".into()
+        } else {
+            raw.to_string()
+        };
     };
-    let seconds = chrono::Utc::now().signed_duration_since(time.with_timezone(&chrono::Utc)).num_seconds();
+    let seconds = chrono::Utc::now()
+        .signed_duration_since(time.with_timezone(&chrono::Utc))
+        .num_seconds();
     if seconds < 45 {
-        return if english { "just now".into() } else { "刚刚".into() };
+        return if english {
+            "just now".into()
+        } else {
+            "刚刚".into()
+        };
     }
     let minutes = seconds / 60;
     if minutes < 60 {
-        return if english { format!("{minutes}m ago") } else { format!("{minutes} 分钟前") };
+        return if english {
+            format!("{minutes}m ago")
+        } else {
+            format!("{minutes} 分钟前")
+        };
     }
     let hours = minutes / 60;
     if hours < 24 {
-        return if english { format!("{hours}h ago") } else { format!("{hours} 小时前") };
+        return if english {
+            format!("{hours}h ago")
+        } else {
+            format!("{hours} 小时前")
+        };
     }
     let days = hours / 24;
-    if english { format!("{days}d ago") } else { format!("{days} 天前") }
+    if english {
+        format!("{days}d ago")
+    } else {
+        format!("{days} 天前")
+    }
 }
-
