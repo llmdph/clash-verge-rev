@@ -22,6 +22,10 @@ use gpui_kit::{Bounds, WindowBounds, px, size};
 use gpui_kit::component::TitleBar;
 
 fn main() {
+    // Runs before anything opens files in the root, so an Administrators-owned root left by an
+    // elevated process can still be rebuilt; the service refuses roots it cannot attribute.
+    #[cfg(windows)]
+    let _ = elevate::repair_app_data_root_owner(&store::app_home(), true);
     install_panic_log();
     acquire_single_instance();
     let initial = store::Store::new().load().verge;

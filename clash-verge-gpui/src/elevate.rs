@@ -652,6 +652,10 @@ fn normalized_destination(relative: &Path) -> Result<String> {
 }
 
 fn owner_credentials(home: &Path) -> Result<OwnerCredentials> {
+    // The service compares the root and token owners against the caller's SID, so a root left
+    // owned by Administrators (created by an elevated process) must be taken back first.
+    #[cfg(windows)]
+    let _ = repair_app_data_root_owner(home, false);
     let app_data_root = std::fs::canonicalize(home).context("无法定位配置目录")?;
     #[cfg(windows)]
     let (identity, token) = {
@@ -876,6 +880,214 @@ fn load_or_create_owner_token(home: &Path, sid: &str) -> Result<String> {
     let mut bytes = [0_u8; 32];
     file.read_exact(&mut bytes).context("无法读取服务身份")?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(windows)]
+mod root_owner {
+    use anyhow::{Context as _, Result, bail};
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+    };
+    use windows_sys::Win32::Security::{EqualSid, OWNER_SECURITY_INFORMATION, PSID};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_OWNER,
+    };
+
+    struct LocalSid(PSID);
+
+    impl LocalSid {
+        fn from_string(sid: &str) -> Result<Self> {
+            let wide: Vec<u16> = sid.encode_utf16().chain([0]).collect();
+            let mut raw = std::ptr::null_mut();
+            if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut raw) } == 0 || raw.is_null() {
+                return Err(std::io::Error::last_os_error()).context("无法解析当前用户 SID");
+            }
+            Ok(Self(raw))
+        }
+    }
+
+    impl Drop for LocalSid {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    fn open_no_reparse(path: &Path, directory: bool, access: u32) -> Result<std::fs::File> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            bail!("路径包含无效字符");
+        }
+        wide.push(0);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("无法打开 {path:?}"));
+        }
+        let file = unsafe { std::fs::File::from_raw_handle(handle) };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("无法检查 {path:?}"));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+        {
+            bail!("{path:?} 不是预期的普通文件或目录");
+        }
+        Ok(file)
+    }
+
+    fn owner_matches(file: &std::fs::File, expected: PSID) -> Result<bool> {
+        let mut owner = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle() as *mut c_void,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 || descriptor.is_null() {
+            bail!("无法读取所有者信息: Windows error {status}");
+        }
+        let matches = !owner.is_null() && unsafe { EqualSid(owner, expected) } != 0;
+        unsafe { LocalFree(descriptor) };
+        Ok(matches)
+    }
+
+    fn take_ownership(path: &Path, expected: PSID) -> Result<()> {
+        let dir = open_no_reparse(path, true, WRITE_OWNER)?;
+        let status = unsafe {
+            SetSecurityInfo(
+                dir.as_raw_handle() as *mut c_void,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                expected,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32)).context("无法接管配置目录所有权");
+        }
+        Ok(())
+    }
+
+    fn is_os_error(error: &anyhow::Error, code: u32) -> bool {
+        error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|io| io.raw_os_error() == Some(code as i32))
+    }
+
+    /// Recreates the root as a directory the current user owns and moves its contents over.
+    /// Any failure puts the data back so a half-moved root never reads as a fresh install.
+    fn rebuild_root(root: &Path, expected: PSID) -> Result<()> {
+        let parent = root.parent().context("配置目录没有上级目录")?;
+        let mut stale = root.file_name().context("配置目录没有名称")?.to_os_string();
+        stale.push(format!(".stale-{}", std::process::id()));
+        let stale = parent.join(stale);
+        std::fs::rename(root, &stale).context("无法暂存旧配置目录")?;
+        if let Err(error) = std::fs::create_dir(root) {
+            let _ = std::fs::rename(&stale, root);
+            return Err(error).context("无法重建配置目录");
+        }
+        let moved = (|| -> Result<()> {
+            let dir = open_no_reparse(root, true, READ_CONTROL)?;
+            if !owner_matches(&dir, expected)? {
+                drop(dir);
+                take_ownership(root, expected)?;
+            }
+            for entry in std::fs::read_dir(&stale)? {
+                let name = entry?.file_name();
+                if name == clash_verge_service_ipc::OWNER_TOKEN_FILE_NAME {
+                    continue;
+                }
+                std::fs::rename(stale.join(&name), root.join(&name))
+                    .with_context(|| format!("无法迁移 {name:?}"))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = moved {
+            if let Ok(entries) = std::fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let _ = std::fs::rename(root.join(&name), stale.join(&name));
+                }
+            }
+            let _ = std::fs::remove_dir(root);
+            let _ = std::fs::rename(&stale, root);
+            return Err(error);
+        }
+        let _ = std::fs::remove_dir_all(&stale);
+        Ok(())
+    }
+
+    fn drop_foreign_token(root: &Path, expected: PSID) -> Result<()> {
+        let path = root.join(clash_verge_service_ipc::OWNER_TOKEN_FILE_NAME);
+        let owned = match open_no_reparse(&path, false, READ_CONTROL) {
+            Ok(file) => owner_matches(&file, expected)?,
+            Err(error) if is_os_error(&error, ERROR_FILE_NOT_FOUND) || is_os_error(&error, ERROR_PATH_NOT_FOUND) => {
+                return Ok(());
+            }
+            Err(_) => false,
+        };
+        if !owned {
+            std::fs::remove_file(&path).context("无法移除属于其它账户的服务身份文件")?;
+        }
+        Ok(())
+    }
+
+    pub fn repair(root: &Path, sid: &str, allow_rebuild: bool) -> Result<()> {
+        std::fs::create_dir_all(root).context("无法创建配置目录")?;
+        let root = std::fs::canonicalize(root).context("无法定位配置目录")?;
+        let expected = LocalSid::from_string(sid)?;
+        let owned = {
+            let dir = open_no_reparse(&root, true, READ_CONTROL)?;
+            owner_matches(&dir, expected.0)?
+        };
+        if !owned {
+            match take_ownership(&root, expected.0) {
+                Ok(()) => {}
+                Err(error) if allow_rebuild && is_os_error(&error, ERROR_ACCESS_DENIED) => {
+                    rebuild_root(&root, expected.0)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        drop_foreign_token(&root, expected.0)
+    }
+}
+
+/// Gives the application data root and owner token back to the current Windows account.
+#[cfg(windows)]
+pub fn repair_app_data_root_owner(root: &Path, allow_rebuild: bool) -> Result<()> {
+    root_owner::repair(root, &current_sid()?, allow_rebuild)
 }
 
 #[cfg(windows)]
