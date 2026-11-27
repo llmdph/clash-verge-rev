@@ -671,9 +671,6 @@ impl Backend {
                     });
                 }
             }
-            if on && !self.tun_is_up().await {
-                anyhow::bail!("虚拟网卡已请求开启，但系统未检测到虚拟网卡适配器，请检查服务模式状态");
-            }
             Ok(())
         }
         .await;
@@ -689,19 +686,17 @@ impl Backend {
         self.get_json("/version").await.is_ok()
     }
 
+    // Mihomo resets `tun.enable` to false when the TUN listener fails, so the core's own
+    // config is authoritative; a freshly recreated Wintun adapter can report Disconnected
+    // to netsh for several seconds even while traffic already flows.
     async fn tun_is_up(&self) -> bool {
-        for _ in 0..6 {
-            let Ok(configs) = self.get_json("/configs").await else {
-                return false;
-            };
-            if configs["tun"]["enable"].as_bool() != Some(true) {
-                return false;
-            }
-            let device = configs["tun"]["device"].as_str().unwrap_or("").trim().to_string();
-            if tun_adapter_present(&device) {
+        for _ in 0..10 {
+            if let Ok(configs) = self.get_json("/configs").await
+                && configs["tun"]["enable"].as_bool() == Some(true)
+            {
                 return true;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
         false
     }
@@ -2911,43 +2906,6 @@ fn mihomo_running(preferred: &str) -> bool {
     })
 }
 
-fn tun_adapter_matches(netsh_output: &str, device: &str) -> bool {
-    let mut names = vec!["meta".to_string(), "mihomo".to_string(), "wintun".to_string()];
-    let device = device.trim().to_ascii_lowercase();
-    if !device.is_empty() && !names.contains(&device) {
-        names.push(device);
-    }
-    for line in netsh_output.lines() {
-        let lower = line.to_ascii_lowercase();
-        let connected = lower.contains("connected") && !lower.contains("disconnected")
-            || (line.contains("已连接") && !line.contains("已断开"));
-        if !connected {
-            continue;
-        }
-        // Interface name is everything after the first three columns in `netsh interface show interface`.
-        let mut parts = lower.split_whitespace();
-        let Some(_) = parts.next() else { continue };
-        let Some(_) = parts.next() else { continue };
-        let Some(_) = parts.next() else { continue };
-        let iface = parts.collect::<Vec<_>>().join(" ");
-        if iface.is_empty() {
-            continue;
-        }
-        if names.iter().any(|name| iface == *name || iface.contains("wintun") || iface.contains("mihomo")) {
-            return true;
-        }
-    }
-    false
-}
-
-fn tun_adapter_present(device: &str) -> bool {
-    let Ok(output) = command("netsh").args(["interface", "show", "interface"]).output() else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    tun_adapter_matches(&text, device)
-}
-
 fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     #[cfg(windows)]
@@ -4627,30 +4585,12 @@ pub(crate) fn valid_test_url(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_pipe_busy_os_error, tun_adapter_matches};
+    use super::is_pipe_busy_os_error;
 
     #[test]
     fn recognizes_pipe_busy_error_code() {
         assert!(is_pipe_busy_os_error(Some(231)));
         assert!(!is_pipe_busy_os_error(Some(2)));
         assert!(!is_pipe_busy_os_error(None));
-    }
-
-    #[test]
-    fn matches_connected_meta_and_custom_tun_adapters() {
-        let output = "\nAdmin State    State          Type             Interface Name\n\
-            -------------------------------------------------------------------------\n\
-            Enabled        Connected      Dedicated        以太网\n\
-            Enabled        Disconnected   Dedicated        Mihomo\n\
-            Enabled        Connected      Dedicated        Meta\n";
-        assert!(tun_adapter_matches(output, ""));
-        assert!(tun_adapter_matches(output, "Mihomo"));
-
-        let disconnected_only = "\nEnabled        Disconnected   Dedicated        Meta\n";
-        assert!(!tun_adapter_matches(disconnected_only, ""));
-
-        let custom_zh = "\n已启用        已连接      专用        ClashTun\n";
-        assert!(tun_adapter_matches(custom_zh, "ClashTun"));
-        assert!(!tun_adapter_matches(custom_zh, ""));
     }
 }
